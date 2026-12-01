@@ -124,6 +124,7 @@ def api_request(
     method: str = "GET",
     json_body: dict[str, Any] | None = None,
     files: dict[str, Any] | None = None,
+    timeout: int = 120,
 ) -> Any:
     headers: dict[str, str] = {}
     token = st.session_state.get("access_token")
@@ -136,7 +137,7 @@ def api_request(
         json=json_body,
         files=files,
         headers=headers,
-        timeout=120,
+        timeout=timeout,
     )
     if not response.ok:
         try:
@@ -179,8 +180,12 @@ def format_timestamp(raw: str | None) -> str:
 # --------------------------------------------------------------------------
 def refresh_health() -> None:
     try:
-        data = api_request("/health")
+        # Keep health checks short so a sleeping Render free-tier API does not
+        # freeze the UI for 2 minutes on initial load.
+        data = api_request("/health", timeout=10)
         st.session_state.health = {"status": data.get("status", "ok"), "ok": True}
+    except requests.Timeout:
+        st.session_state.health = {"status": "waking up (retry in a moment)", "ok": False}
     except Exception as exc:
         st.session_state.health = {"status": str(exc)[:60], "ok": False}
 

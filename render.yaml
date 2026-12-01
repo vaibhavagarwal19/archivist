@@ -58,6 +58,11 @@ services:
         sync: false
       - key: LANGSMITH_PROJECT
         value: archivist
+      # Optional: set both in Render dashboard to open real GitHub Issues after approval.
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_REPO
+        sync: false
 
   - type: web
     name: archivist-ui

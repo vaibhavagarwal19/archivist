@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -19,8 +20,12 @@ async def lifespan(_: FastAPI):
     # Before init_db so the startup log states plainly whether traces are on.
     configure_tracing()
     init_db()
-    rebuild_index_if_requested()
+    # Run startup reindex off the main startup path so Render's health check
+    # passes immediately instead of timing out while embedding documents.
+    reindex_task = asyncio.create_task(asyncio.to_thread(rebuild_index_if_requested))
     yield
+    if not reindex_task.done():
+        reindex_task.cancel()
 
 
 def rebuild_index_if_requested() -> None:
