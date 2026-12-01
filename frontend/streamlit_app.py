@@ -424,6 +424,57 @@ def render_clarification(result: dict[str, Any], key_prefix: str) -> None:
             st.rerun()
 
 
+def submit_approval(message_index: int, thread_id: str, approved: bool) -> None:
+    try:
+        result = api_request(
+            f"/api/v1/chat/{thread_id}/approve",
+            method="POST",
+            json_body={"approved": approved},
+        )
+        st.session_state.messages[message_index] = {
+            "role": "assistant",
+            "content": result.get("answer", ""),
+            "result": result,
+        }
+    except Exception as exc:
+        set_message("error", f"Could not submit approval decision: {exc}")
+
+
+def render_approval_card(result: dict[str, Any], key_prefix: str, message_index: int) -> None:
+    """Pause card shown when side-effecting tools await explicit confirmation."""
+    st.warning(result.get("answer") or "Approval required before executing side-effecting actions.")
+    for step in result.get("pending_actions") or []:
+        name = TOOL_LABELS.get(step.get("tool_name", ""), step.get("tool_name", "tool"))
+        args = step.get("args") or {}
+        arg_summary = ", ".join(f"{k}={v}" for k, v in args.items())
+        why = step.get("rationale") or ""
+        st.markdown(
+            f'<div class="step"><div class="step-name">{name}</div>'
+            f'<div class="step-why">{arg_summary}</div>'
+            f'<div class="step-why">{why}</div></div>',
+            unsafe_allow_html=True,
+        )
+    thread_id = result.get("thread_id") or st.session_state.thread_id
+    col_approve, col_reject = st.columns(2)
+    if col_approve.button(
+        "Approve & Execute",
+        key=f"{key_prefix}-approve",
+        type="primary",
+        use_container_width=True,
+        disabled=not thread_id,
+    ):
+        submit_approval(message_index, thread_id, approved=True)
+        st.rerun()
+    if col_reject.button(
+        "Reject",
+        key=f"{key_prefix}-reject",
+        use_container_width=True,
+        disabled=not thread_id,
+    ):
+        submit_approval(message_index, thread_id, approved=False)
+        st.rerun()
+
+
 def send_chat(prompt: str) -> None:
     st.session_state.messages.append({"role": "user", "content": prompt})
     try:
@@ -488,6 +539,10 @@ def render_chat_page() -> None:
             result = message.get("result")
             if result and result.get("clarification_needed"):
                 render_clarification(result, key_prefix=f"clar-{i}")
+                continue
+            if result and result.get("approval_required"):
+                render_approval_card(result, key_prefix=f"appr-{i}", message_index=i)
+                render_trace(result)
                 continue
             # Rendered as markdown so headings, lists and bold in the model's
             # output display properly instead of as literal source text.

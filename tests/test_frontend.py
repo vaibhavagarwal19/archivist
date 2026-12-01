@@ -132,6 +132,30 @@ def test_clarification_message_renders(stub_api):
     assert not app.exception
 
 
+def test_approval_required_message_renders(stub_api):
+    approval_response = {
+        **CHAT_RESPONSE,
+        "thread_id": "thread-approval-1",
+        "approval_required": True,
+        "pending_actions": [
+            {
+                "tool_name": "create_ticket",
+                "args": {"team": "operations", "issue": "Payroll outage"},
+                "rationale": "Escalate the payroll incident.",
+            }
+        ],
+        "tool_calls": [],
+    }
+    app = signed_in_app()
+    app.session_state["thread_id"] = "thread-approval-1"
+    app.session_state["messages"] = [
+        {"role": "user", "content": "open a ticket for the payroll outage"},
+        {"role": "assistant", "content": approval_response["answer"], "result": approval_response},
+    ]
+    app.run()
+    assert not app.exception
+
+
 def test_failed_request_message_renders(stub_api):
     app = signed_in_app()
     app.session_state["messages"] = [

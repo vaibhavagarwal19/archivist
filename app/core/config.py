@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     enable_background_tasks: bool = False
     # The only address the agent may contact when the user names none.
     default_notification_email: str = ""
+    # Real GitHub Issues integration for create_ticket (falls back to dry-run when unset).
+    github_token: str = ""
+    github_repo: str = ""
+    github_api_base_url: str = "https://api.github.com"
     faiss_index_path: str = str(BASE_DIR / "storage" / "faiss" / "index")
     upload_dir: str = str(BASE_DIR / "storage" / "uploads")
     max_upload_size_bytes: int = Field(default=5 * 1024 * 1024, ge=1)

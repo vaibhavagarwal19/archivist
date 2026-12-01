@@ -4,9 +4,12 @@ import asyncio
 import json
 import time
 from typing import Any, Literal
+from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
@@ -52,6 +55,7 @@ class AgentState(BaseModel):
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     # Injection categories detected in retrieved content, if any.
     injection_flags: list[str] = Field(default_factory=list)
+    approval_status: Literal["none", "pending", "approved", "rejected"] = "none"
 
 
 class IntentClassification(BaseModel):
@@ -146,6 +150,7 @@ class LangGraphAgentService:
         self.action_service = InternalActionService()
         self.report_service = ReportService()
         self.summary_service = SummaryService()
+        self.checkpointer = MemorySaver()
         self.graph = self._build_graph()
 
     async def _invoke_json_model(
@@ -817,11 +822,67 @@ class LangGraphAgentService:
             return "understand_document"
         return "plan_actions"
 
+    async def _approve_actions_node(self, state: AgentState) -> dict[str, Any]:
+        """Pause graph execution before running side-effecting tools.
+
+        LangGraph's `interrupt()` checkpoints the graph state and returns
+        control to the caller. Resuming via `Command(resume={"approved": ...})`
+        either proceeds to `execute_actions` or strips the side-effecting steps
+        and records the user's rejection.
+        """
+        pending = [step for step in state.plan if step.tool_name in SIDE_EFFECTING_TOOLS]
+        if not pending:
+            return {"approval_status": "approved"}
+
+        decision = interrupt(
+            {
+                "type": "action_approval",
+                "actions": [step.model_dump() for step in pending],
+            }
+        )
+        approved = bool(decision.get("approved", False)) if isinstance(decision, dict) else bool(decision)
+        note = str(decision.get("note", "")).strip() if isinstance(decision, dict) else ""
+
+        if approved:
+            return {"approval_status": "approved"}
+
+        remaining_steps = [step for step in state.plan if step.tool_name not in SIDE_EFFECTING_TOOLS]
+        declined_names = ", ".join(step.tool_name for step in pending)
+        summary = f"User declined side-effecting action(s): {declined_names}."
+        if note:
+            summary += f" Note: {note}"
+        return {
+            "approval_status": "rejected",
+            "plan": remaining_steps,
+            "tool_summary": summary,
+        }
+
     @staticmethod
     def _route_after_action_plan(state: AgentState) -> str:
+        if not state.plan:
+            return "respond"
+        if any(step.tool_name in SIDE_EFFECTING_TOOLS for step in state.plan):
+            return "approve_actions"
+        return "execute_actions"
+
+    @staticmethod
+    def _route_after_approval(state: AgentState) -> str:
         if state.plan:
             return "execute_actions"
         return "respond"
+
+    @staticmethod
+    def _checkpoint_thread_id(user_id: int | None, thread_id: str | None) -> str:
+        base = thread_id or uuid4().hex
+        return f"user-{user_id}:{base}" if user_id is not None else base
+
+    @staticmethod
+    def _format_approval_prompt(pending: list[PlannedStep]) -> str:
+        names = ", ".join(step.tool_name for step in pending)
+        return (
+            f"Approval required before executing side-effecting action(s): {names}. "
+            "Review the planned parameters and approve or reject to continue."
+        )
 
     def _build_graph(self):
         graph = StateGraph(AgentState)
@@ -831,6 +892,7 @@ class LangGraphAgentService:
         graph.add_node("clarify_request", self._clarify_request_node)
         graph.add_node("understand_document", self._understand_document_node)
         graph.add_node("plan_actions", self._plan_actions_node)
+        graph.add_node("approve_actions", self._approve_actions_node)
         graph.add_node("execute_actions", self._execute_actions_node)
         graph.add_node("respond", self._respond_node)
 
@@ -873,13 +935,62 @@ class LangGraphAgentService:
             "plan_actions",
             self._route_after_action_plan,
             {
+                "approve_actions": "approve_actions",
+                "execute_actions": "execute_actions",
+                "respond": "respond",
+            },
+        )
+        graph.add_conditional_edges(
+            "approve_actions",
+            self._route_after_approval,
+            {
                 "execute_actions": "execute_actions",
                 "respond": "respond",
             },
         )
         graph.add_edge("execute_actions", "respond")
         graph.add_edge("respond", END)
-        return graph.compile()
+        return graph.compile(checkpointer=self.checkpointer)
+
+    def _build_response(
+        self,
+        result: Any,
+        config: dict[str, Any],
+        usage: dict[str, Any],
+    ) -> ChatResponse:
+        paused = isinstance(result, dict) and bool(result.get("__interrupt__"))
+        if not paused:
+            snapshot = self.graph.get_state(config)
+            paused = bool(snapshot and snapshot.next and "approve_actions" in snapshot.next)
+
+        if isinstance(result, AgentState):
+            state = result
+        else:
+            payload = {k: v for k, v in result.items() if k != "__interrupt__"} if isinstance(result, dict) else result
+            state = AgentState.model_validate(payload)
+
+        pending_actions = (
+            [step for step in state.plan if step.tool_name in SIDE_EFFECTING_TOOLS]
+            if paused
+            else []
+        )
+        answer = self._format_approval_prompt(pending_actions) if paused else state.answer
+
+        return ChatResponse(
+            intent=state.intent,
+            confidence=state.confidence,
+            intent_reason=state.intent_reason,
+            answer=answer,
+            clarification_needed=state.clarification_needed,
+            candidate_documents=state.candidate_documents,
+            approval_required=paused,
+            pending_actions=pending_actions,
+            context=state.context,
+            plan=state.plan,
+            tool_calls=state.tool_calls,
+            injection_flags=state.injection_flags,
+            usage=usage,
+        )
 
     async def run(
         self,
@@ -888,8 +999,10 @@ class LangGraphAgentService:
         user_id: int | None = None,
         document_id: int | None = None,
         history: list[dict[str, str]] | None = None,
+        thread_id: str | None = None,
     ) -> ChatResponse:
         started = time.perf_counter()
+        config = {"configurable": {"thread_id": self._checkpoint_thread_id(user_id, thread_id)}}
         with telemetry.collect(model=get_settings().llm_model) as metrics:
             result = await self.graph.ainvoke(
                 AgentState(
@@ -898,26 +1011,32 @@ class LangGraphAgentService:
                     user_id=user_id,
                     document_id=document_id,
                     history=history or [],
-                )
+                ),
+                config=config,
             )
-        if isinstance(result, AgentState):
-            state = result
-        else:
-            state = AgentState.model_validate(result)
-
         usage = metrics.as_dict()
         usage["total_seconds"] = round(time.perf_counter() - started, 3)
+        return self._build_response(result, config, usage)
 
-        return ChatResponse(
-            intent=state.intent,
-            confidence=state.confidence,
-            intent_reason=state.intent_reason,
-            answer=state.answer,
-            clarification_needed=state.clarification_needed,
-            candidate_documents=state.candidate_documents,
-            context=state.context,
-            plan=state.plan,
-            tool_calls=state.tool_calls,
-            injection_flags=state.injection_flags,
-            usage=usage,
-        )
+    async def resume_approval(
+        self,
+        *,
+        user_id: int,
+        thread_id: str,
+        approved: bool,
+        note: str = "",
+    ) -> ChatResponse:
+        config = {"configurable": {"thread_id": self._checkpoint_thread_id(user_id, thread_id)}}
+        snapshot = self.graph.get_state(config)
+        if not snapshot or not snapshot.next or "approve_actions" not in snapshot.next:
+            raise ValueError("No pending action approval found for this thread.")
+
+        started = time.perf_counter()
+        with telemetry.collect(model=get_settings().llm_model) as metrics:
+            result = await self.graph.ainvoke(
+                Command(resume={"approved": approved, "note": note}),
+                config=config,
+            )
+        usage = metrics.as_dict()
+        usage["total_seconds"] = round(time.perf_counter() - started, 3)
+        return self._build_response(result, config, usage)

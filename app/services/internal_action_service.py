@@ -1,8 +1,10 @@
 import json
 
+import requests
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.document import Document
 from app.models.report import Report
 from app.models.user import User
@@ -51,19 +53,98 @@ class InternalActionService:
         )
 
     def create_ticket(self, db: Session, owner: User, team: str, issue: str, priority: str) -> ToolCallRecord:
+        settings = get_settings()
+        token = settings.github_token.strip()
+        repo = settings.github_repo.strip()
         payload = {"team": team, "issue": issue, "priority": priority}
-        action = self._record_action(
+
+        if not token or not repo:
+            action = self._record_action(
+                db,
+                owner,
+                action_type="create_ticket",
+                title=f"[Dry-run] {team.title()} ticket",
+                input_payload=payload,
+                output_payload={
+                    **payload,
+                    "mode": "dry_run",
+                    "ticket_status": "dry_run",
+                    "reason": "GITHUB_TOKEN or GITHUB_REPO is not configured.",
+                },
+            )
+            return ToolCallRecord(
+                name="create_ticket",
+                args={**payload, "mode": "dry_run"},
+                output=(
+                    f"[Dry-run] Ticket #{action.id} recorded locally for team={team} "
+                    f"priority={priority} (set GITHUB_TOKEN and GITHUB_REPO for live GitHub Issues): {issue}"
+                ),
+            )
+
+        issue_title = f"[{priority.upper()}][{team}] {issue[:120]}"
+        issue_body = (
+            f"**Team:** {team}\n"
+            f"**Priority:** {priority}\n"
+            f"**Requested by:** {owner.email}\n\n"
+            f"### Description\n{issue}\n"
+        )
+        labels = [label for label in [team.strip().lower(), f"priority:{priority.strip().lower()}"] if label]
+        url = f"{settings.github_api_base_url.rstrip('/')}/repos/{repo}/issues"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        response = requests.post(
+            url,
+            json={"title": issue_title, "body": issue_body, "labels": labels},
+            headers=headers,
+            timeout=15,
+        )
+        if not response.ok:
+            try:
+                detail = response.json().get("message") or response.text
+            except Exception:
+                detail = response.text
+            self._record_action(
+                db,
+                owner,
+                action_type="create_ticket",
+                title=f"[Failed] {team.title()} ticket",
+                input_payload=payload,
+                output_payload={
+                    **payload,
+                    "mode": "github",
+                    "repo": repo,
+                    "status_code": response.status_code,
+                    "error": detail,
+                },
+                status="failed",
+            )
+            raise RuntimeError(f"GitHub Issues API error ({response.status_code}): {detail}")
+
+        data = response.json()
+        issue_number = data.get("number")
+        issue_url = data.get("html_url", "")
+        self._record_action(
             db,
             owner,
             action_type="create_ticket",
-            title=f"{team.title()} ticket",
+            title=issue_title[:255],
             input_payload=payload,
-            output_payload={**payload, "ticket_status": "open"},
+            output_payload={
+                **payload,
+                "mode": "github",
+                "repo": repo,
+                "issue_number": issue_number,
+                "issue_url": issue_url,
+                "ticket_status": "open",
+            },
         )
         return ToolCallRecord(
             name="create_ticket",
-            args=payload,
-            output=f"Ticket #{action.id} created for team={team} priority={priority}: {issue}",
+            args={**payload, "mode": "github", "repo": repo},
+            output=f"GitHub Issue #{issue_number} created ({issue_url}) for team={team} priority={priority}.",
         )
 
     def send_email(
@@ -97,11 +178,12 @@ class InternalActionService:
         title: str,
         input_payload: dict,
         output_payload: dict,
+        status: str = "completed",
     ) -> WorkflowAction:
         action = WorkflowAction(
             action_type=action_type,
             title=title,
-            status="completed",
+            status=status,
             input_payload=json.dumps(input_payload, ensure_ascii=True),
             output_payload=json.dumps(output_payload, ensure_ascii=True),
             owner_id=owner.id,

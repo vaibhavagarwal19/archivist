@@ -27,6 +27,11 @@ class PlannedStep(BaseModel):
     rationale: str = ""
 
 
+class ApprovalDecisionRequest(BaseModel):
+    approved: bool
+    note: str = ""
+
+
 class ChatResponse(BaseModel):
     thread_id: str = ""
     intent: str
@@ -35,6 +40,8 @@ class ChatResponse(BaseModel):
     answer: str
     clarification_needed: bool = False
     candidate_documents: list[CandidateDocument] = Field(default_factory=list)
+    approval_required: bool = False
+    pending_actions: list[PlannedStep] = Field(default_factory=list)
     context: list[str] = Field(default_factory=list)
     plan: list[PlannedStep] = Field(default_factory=list)
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)

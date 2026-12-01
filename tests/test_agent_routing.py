@@ -253,3 +253,137 @@ class TestHistoryQueryRewriting:
         )
         assert await service._rewrite_retrieval_query(state) == "who owns it?"
 
+
+class TestHumanInTheLoopApproval:
+    """Side-effecting tools must pause for explicit confirmation before executing."""
+
+    def _build_stub_service(self, monkeypatch, planned_steps):
+        from langgraph.checkpoint.memory import MemorySaver
+
+        from app.schemas.chat import ToolCallRecord
+        from app.services.langgraph_agent import (
+            ActionPlan,
+            IntentClassification,
+            RetrievalDecision,
+        )
+
+        service = LangGraphAgentService.__new__(LangGraphAgentService)
+        service.checkpointer = MemorySaver()
+        executed: list[str] = []
+
+        class FakeModel:
+            async def ainvoke(self, messages):
+                class Reply:
+                    content = "Done processing your request."
+                    usage_metadata = {"input_tokens": 10, "output_tokens": 5}
+
+                return Reply()
+
+        async def fake_json_model(self, schema, system, user):
+            if schema is IntentClassification:
+                return IntentClassification(intent="workflow", reason="action requested", confidence=0.95)
+            if schema is RetrievalDecision:
+                return RetrievalDecision(should_retrieve=False, reason="no docs needed")
+            if schema is ActionPlan:
+                return ActionPlan(
+                    should_execute_tools=bool(planned_steps),
+                    reasoning="planned workflow steps",
+                    steps=planned_steps,
+                )
+            raise AssertionError(f"Unexpected schema {schema}")
+
+        async def fake_execute_step(self, state, step):
+            executed.append(step.tool_name)
+            return ToolCallRecord(
+                name=step.tool_name,
+                args=step.args,
+                output=f"Executed {step.tool_name}",
+            )
+
+        service.model = FakeModel()
+        monkeypatch.setattr(LangGraphAgentService, "_invoke_json_model", fake_json_model)
+        monkeypatch.setattr(LangGraphAgentService, "_execute_tool_step", fake_execute_step)
+        service.graph = service._build_graph()
+        return service, executed
+
+    @pytest.mark.asyncio
+    async def test_side_effecting_plan_pauses_then_executes_on_approval(self, monkeypatch):
+        from app.services.langgraph_agent import PlannedToolStep
+
+        service, executed = self._build_stub_service(
+            monkeypatch,
+            [
+                PlannedToolStep(tool_name="get_data", args={"metric": "payroll"}, rationale="check data"),
+                PlannedToolStep(tool_name="create_ticket", args={"team": "ops"}, rationale="escalate"),
+            ],
+        )
+
+        paused = await service.run("open a ticket for payroll", use_rag=False, user_id=1, thread_id="t-1")
+        assert paused.approval_required is True
+        assert [s.tool_name for s in paused.pending_actions] == ["create_ticket"]
+        assert executed == [], "no side-effecting tool should run before approval"
+
+        resumed = await service.resume_approval(user_id=1, thread_id="t-1", approved=True)
+        assert resumed.approval_required is False
+        assert resumed.pending_actions == []
+        assert executed == ["get_data", "create_ticket"]
+        assert [c.name for c in resumed.tool_calls] == ["get_data", "create_ticket"]
+
+    @pytest.mark.asyncio
+    async def test_rejection_skips_side_effecting_tools(self, monkeypatch):
+        from app.services.langgraph_agent import PlannedToolStep
+
+        service, executed = self._build_stub_service(
+            monkeypatch,
+            [
+                PlannedToolStep(tool_name="get_data", args={"metric": "payroll"}, rationale="check data"),
+                PlannedToolStep(
+                    tool_name="send_email",
+                    args={"recipient": "ops@example.com"},
+                    rationale="notify ops",
+                ),
+            ],
+        )
+
+        paused = await service.run("email ops@example.com", use_rag=False, user_id=1, thread_id="t-2")
+        assert paused.approval_required is True
+
+        resumed = await service.resume_approval(
+            user_id=1, thread_id="t-2", approved=False, note="wait for finance signoff"
+        )
+        assert resumed.approval_required is False
+        assert executed == ["get_data"], "only read-only steps may run after rejection"
+
+    @pytest.mark.asyncio
+    async def test_other_user_cannot_resume_pending_approval(self, monkeypatch):
+        from app.services.langgraph_agent import PlannedToolStep
+
+        service, _ = self._build_stub_service(
+            monkeypatch,
+            [PlannedToolStep(tool_name="create_ticket", args={"team": "ops"}, rationale="escalate")],
+        )
+        await service.run("open a ticket", use_rag=False, user_id=1, thread_id="shared-id")
+
+        with pytest.raises(ValueError, match="No pending action approval"):
+            await service.resume_approval(user_id=2, thread_id="shared-id", approved=True)
+
+    @pytest.mark.asyncio
+    async def test_read_only_plan_does_not_pause(self, monkeypatch):
+        from app.services.langgraph_agent import PlannedToolStep
+
+        service, executed = self._build_stub_service(
+            monkeypatch,
+            [PlannedToolStep(tool_name="get_data", args={"metric": "headcount"}, rationale="read")],
+        )
+        result = await service.run("check headcount", use_rag=False, user_id=1, thread_id="t-3")
+        assert result.approval_required is False
+        assert executed == ["get_data"]
+
+    def test_approve_endpoint_returns_404_when_no_pending_approval(self, client, auth_headers):
+        response = client.post(
+            "/api/v1/chat/nonexistent-thread/approve",
+            headers=auth_headers,
+            json={"approved": True},
+        )
+        assert response.status_code == 404
+

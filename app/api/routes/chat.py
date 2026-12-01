@@ -1,12 +1,12 @@
 from functools import lru_cache
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.db.session import get_db
 from app.models.user import User
-from app.schemas.chat import ChatRequest, ChatResponse
+from app.schemas.chat import ApprovalDecisionRequest, ChatRequest, ChatResponse
 from app.services.conversation_service import ConversationService, new_thread_id
 from app.services.langgraph_agent import LangGraphAgentService
 
@@ -44,11 +44,35 @@ async def chat_with_agent(
         user_id=current_user.id,
         document_id=payload.document_id,
         history=history,
+        thread_id=thread_id,
     )
     response.thread_id = thread_id
 
     conversations.append(db, current_user, thread_id, "user", payload.query)
-    conversations.append(db, current_user, thread_id, "assistant", response.answer)
+    if not response.approval_required:
+        conversations.append(db, current_user, thread_id, "assistant", response.answer)
+    return response
+
+
+@router.post("/{thread_id}/approve", response_model=ChatResponse)
+async def approve_pending_actions(
+    thread_id: str,
+    payload: ApprovalDecisionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ChatResponse:
+    try:
+        response = await get_agent_service().resume_approval(
+            user_id=current_user.id,
+            thread_id=thread_id,
+            approved=payload.approved,
+            note=payload.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    response.thread_id = thread_id
+    ConversationService().append(db, current_user, thread_id, "assistant", response.answer)
     return response
 
 
