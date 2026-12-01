@@ -56,6 +56,25 @@ def scan_for_injection(text: str) -> list[str]:
     return sorted(found)
 
 
+def partition_chunks(chunks: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split retrieved chunks into (clean, flagged, sorted_flags).
+
+    Scanning per chunk lets the agent quarantine a poisoned chunk without
+    contaminating clean chunks from other documents.
+    """
+    clean: list[str] = []
+    flagged: list[str] = []
+    all_flags: set[str] = set()
+    for chunk in chunks:
+        flags = scan_for_injection(chunk)
+        if flags:
+            flagged.append(chunk)
+            all_flags.update(flags)
+        else:
+            clean.append(chunk)
+    return clean, flagged, sorted(all_flags)
+
+
 def wrap_untrusted(text: str) -> str:
     """Frame retrieved content so the model can tell data from instructions."""
     if not text:

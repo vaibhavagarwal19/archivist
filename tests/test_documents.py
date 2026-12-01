@@ -369,3 +369,14 @@ class TestUploadTypeValidation:
         )
         assert fake_vector_store == [], "a refused file must never reach the vector store"
         assert client.get("/api/v1/upload-doc", headers=auth_headers).json()["documents"] == []
+
+    def test_oversized_upload_is_rejected_with_413(self, client, auth_headers, fake_vector_store, monkeypatch):
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(settings, "max_upload_size_bytes", 32)
+
+        response = upload(client, auth_headers, "huge.txt", "a" * 64)
+        assert response.status_code == 413
+        assert "size limit" in response.json()["detail"]
+        assert fake_vector_store == []

@@ -90,12 +90,31 @@ class DocumentService:
             raise HTTPException(status_code=400, detail="Uploaded file contains no readable text")
         return content
 
+    async def _read_bounded(self, upload: UploadFile) -> bytes:
+        """Read an upload in chunks and fail fast if it exceeds max_upload_size_bytes."""
+        limit = self.settings.max_upload_size_bytes
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            piece = await upload.read(64 * 1024)
+            if not piece:
+                break
+            total += len(piece)
+            if total > limit:
+                max_mb = limit / (1024 * 1024)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file exceeds the {max_mb:.1f} MB size limit.",
+                )
+            chunks.append(piece)
+        return b"".join(chunks)
+
     async def save_upload(self, db: Session, owner: User, upload: UploadFile) -> Document:
         Path(self.settings.upload_dir).mkdir(parents=True, exist_ok=True)
         safe_name = self._safe_file_name(upload.filename)
         file_path = Path(self.settings.upload_dir) / safe_name
 
-        raw_bytes = await upload.read()
+        raw_bytes = await self._read_bounded(upload)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
 

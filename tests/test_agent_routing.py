@@ -175,3 +175,81 @@ class TestResponseComposition:
         source = inspect.getsource(LangGraphAgentService._build_graph)
         assert 'graph.add_edge("execute_actions", "respond")' in source
         assert 'graph.add_edge("execute_actions", END)' not in source
+
+
+class TestGreetingShortCircuit:
+    def test_greeting_routes_directly_to_respond(self):
+        assert LangGraphAgentService._route_after_intent(AgentState(query="hi", intent="greeting")) == "respond"
+        assert (
+            LangGraphAgentService._route_after_intent(AgentState(query="check policy", intent="knowledge_lookup"))
+            == "plan_retrieval"
+        )
+
+
+class TestHistoryQueryRewriting:
+    @pytest.mark.asyncio
+    async def test_single_turn_skips_rewrite_model_call(self, monkeypatch):
+        service = LangGraphAgentService.__new__(LangGraphAgentService)
+        called = False
+
+        async def fail_if_called(*args, **kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("Should not invoke rewrite model without history")
+
+        monkeypatch.setattr(LangGraphAgentService, "_invoke_json_model", fail_if_called)
+        state = AgentState(query="What is the leave policy?", history=[])
+        assert await service._rewrite_retrieval_query(state) == "What is the leave policy?"
+        assert called is False
+
+    @pytest.mark.asyncio
+    async def test_follow_up_query_is_rewritten_for_vector_search(self, monkeypatch):
+        from app.services.langgraph_agent import SearchQueryRewrite
+
+        service = LangGraphAgentService.__new__(LangGraphAgentService)
+        captured_query = {}
+
+        class FakeVectorStore:
+            def search_chunks(self, query, k=4, owner_id=None, document_id=None):
+                captured_query["query"] = query
+                return [{"document_id": 1, "file_name": "ops.txt", "content": "Payroll is owned by Finance."}]
+
+        async def fake_rewrite(self, schema, system, user):
+            assert schema is SearchQueryRewrite
+            return SearchQueryRewrite(
+                standalone_query="Who owns payroll incident escalation?",
+                reason="Resolved 'that' to payroll incident escalation.",
+            )
+
+        service.vector_store = FakeVectorStore()
+        monkeypatch.setattr(LangGraphAgentService, "_invoke_json_model", fake_rewrite)
+
+        state = AgentState(
+            query="and who owns that?",
+            should_retrieve=True,
+            user_id=1,
+            history=[
+                {"role": "user", "content": "What does the playbook say about payroll incidents?"},
+                {"role": "assistant", "content": "Escalate within 15 minutes."},
+            ],
+        )
+        result = await service._retrieve_context_node(state)
+
+        assert captured_query["query"] == "Who owns payroll incident escalation?"
+        assert result["rewritten_query"] == "Who owns payroll incident escalation?"
+        assert len(result["context"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_rewrite_failure_falls_back_to_raw_query(self, monkeypatch):
+        service = LangGraphAgentService.__new__(LangGraphAgentService)
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError("model unavailable")
+
+        monkeypatch.setattr(LangGraphAgentService, "_invoke_json_model", boom)
+        state = AgentState(
+            query="who owns it?",
+            history=[{"role": "user", "content": "Tell me about payroll."}],
+        )
+        assert await service._rewrite_retrieval_query(state) == "who owns it?"
+

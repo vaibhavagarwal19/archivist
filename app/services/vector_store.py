@@ -1,3 +1,4 @@
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,11 @@ def get_embeddings():
     return build_embeddings(get_settings())
 
 
+# Serialize in-process reads/writes to the local FAISS files so concurrent
+# uploads, deletes, and searches do not race on disk.
+_INDEX_LOCK = threading.RLock()
+
+
 class VectorStoreService:
     def __init__(self) -> None:
         settings = get_settings()
@@ -76,12 +82,13 @@ class VectorStoreService:
 
     def add_documents(self, texts: list[str], metadatas: list[dict]) -> None:
         documents = [LCDocument(page_content=text, metadata=metadata) for text, metadata in zip(texts, metadatas, strict=False)]
-        store = self._load_store()
-        if store is None:
-            store = FAISS.from_documents(documents, self.embeddings)
-        else:
-            store.add_documents(documents)
-        store.save_local(str(self.index_path))
+        with _INDEX_LOCK:
+            store = self._load_store()
+            if store is None:
+                store = FAISS.from_documents(documents, self.embeddings)
+            else:
+                store.add_documents(documents)
+            store.save_local(str(self.index_path))
 
     def delete_document(self, document_id: int) -> int:
         """Remove every chunk belonging to one document. Returns the count.
@@ -89,22 +96,23 @@ class VectorStoreService:
         Without this, deleting a document would leave its text retrievable -
         and quotable in answers - long after the user removed it.
         """
-        store = self._load_store()
-        if store is None:
-            return 0
+        with _INDEX_LOCK:
+            store = self._load_store()
+            if store is None:
+                return 0
 
-        doomed = [
-            docstore_id
-            for docstore_id in store.index_to_docstore_id.values()
-            if str(getattr(store.docstore.search(docstore_id), "metadata", {}).get("document_id", ""))
-            == str(document_id)
-        ]
-        if not doomed:
-            return 0
+            doomed = [
+                docstore_id
+                for docstore_id in store.index_to_docstore_id.values()
+                if str(getattr(store.docstore.search(docstore_id), "metadata", {}).get("document_id", ""))
+                == str(document_id)
+            ]
+            if not doomed:
+                return 0
 
-        store.delete(doomed)
-        store.save_local(str(self.index_path))
-        return len(doomed)
+            store.delete(doomed)
+            store.save_local(str(self.index_path))
+            return len(doomed)
 
     def search_chunks(
         self,
@@ -113,30 +121,31 @@ class VectorStoreService:
         owner_id: int | None = None,
         document_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        store = self._load_store()
-        if store is None:
-            return []
+        with _INDEX_LOCK:
+            store = self._load_store()
+            if store is None:
+                return []
 
-        # Filtering has to happen inside the search, not after it. Fetching the
-        # global top-N and then discarding other users' chunks returned nothing
-        # whenever a caller's documents fell outside that global window - so a
-        # user with relevant documents could get zero results purely because
-        # other tenants' chunks scored higher.
-        def matches(metadata: dict) -> bool:
-            if owner_id is not None and str(metadata.get("owner_id", "")) != str(owner_id):
-                return False
-            if document_id is not None and str(metadata.get("document_id", "")) != str(document_id):
-                return False
-            return True
+            # Filtering has to happen inside the search, not after it. Fetching the
+            # global top-N and then discarding other users' chunks returned nothing
+            # whenever a caller's documents fell outside that global window - so a
+            # user with relevant documents could get zero results purely because
+            # other tenants' chunks scored higher.
+            def matches(metadata: dict) -> bool:
+                if owner_id is not None and str(metadata.get("owner_id", "")) != str(owner_id):
+                    return False
+                if document_id is not None and str(metadata.get("document_id", "")) != str(document_id):
+                    return False
+                return True
 
-        raw_results = store.similarity_search_with_score(
-            query,
-            k=k,
-            filter=matches,
-            # Widen the candidate pool the filter is applied to; without this
-            # FAISS still only considers its own small default window.
-            fetch_k=max(k * 25, 100),
-        )
+            raw_results = store.similarity_search_with_score(
+                query,
+                k=k,
+                filter=matches,
+                # Widen the candidate pool the filter is applied to; without this
+                # FAISS still only considers its own small default window.
+                fetch_k=max(k * 25, 100),
+            )
         trimmed = [{"document": doc, "score": score} for doc, score in raw_results][:k]
         return [
             {

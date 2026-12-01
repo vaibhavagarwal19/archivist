@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any, Literal
@@ -40,6 +41,7 @@ class AgentState(BaseModel):
     confidence: float = 0.0
     intent_reason: str = ""
     should_retrieve: bool = False
+    rewritten_query: str = ""
     clarification_needed: bool = False
     candidate_documents: list[CandidateDocument] = Field(default_factory=list)
     context: list[str] = Field(default_factory=list)
@@ -60,6 +62,11 @@ class IntentClassification(BaseModel):
 
 class RetrievalDecision(BaseModel):
     should_retrieve: bool
+    reason: str = Field(min_length=1)
+
+
+class SearchQueryRewrite(BaseModel):
+    standalone_query: str = Field(min_length=1)
     reason: str = Field(min_length=1)
 
 
@@ -450,18 +457,51 @@ class LangGraphAgentService:
         except Exception:
             return {"should_retrieve": self._heuristic_should_retrieve(state.query, state.intent)}
 
+    async def _rewrite_retrieval_query(self, state: AgentState) -> str:
+        """Turn a follow-up like 'and who owns that?' into a standalone search query.
+
+        Single-turn requests skip the model call entirely so there is zero
+        latency cost when there is no prior context to resolve.
+        """
+        if not state.history:
+            return state.query
+
+        try:
+            rewritten = await self._invoke_json_model(
+                SearchQueryRewrite,
+                (
+                    "Rewrite the latest user query into a self-contained search query for "
+                    "document retrieval, resolving pronouns or references using the prior "
+                    "conversation. Keep it concise and preserve exact entity names, policies, "
+                    "and technical terms. If the latest query is already self-contained, "
+                    "return it unchanged."
+                ),
+                (
+                    f"Conversation so far (oldest first):\n{self._format_history(state.history)}\n\n"
+                    f"Latest user query:\n{state.query}"
+                ),
+            )
+            candidate = rewritten.standalone_query.strip()
+            return candidate or state.query
+        except Exception:
+            return state.query
+
     async def _retrieve_context_node(self, state: AgentState) -> dict[str, Any]:
         if not state.should_retrieve:
             return {"context": []}
 
-        matches = self.vector_store.search_chunks(
-            state.query,
-            k=4,
-            owner_id=state.user_id,
-            document_id=state.document_id,
+        search_query = await self._rewrite_retrieval_query(state)
+        # Vector search runs ONNX embeddings and local disk I/O synchronously,
+        # so offload it to a worker thread to keep FastAPI's event loop responsive.
+        matches = await asyncio.to_thread(
+            self.vector_store.search_chunks,
+            search_query,
+            4,
+            state.user_id,
+            state.document_id,
         )
         if not matches:
-            return {"context": []}
+            return {"context": [], "rewritten_query": search_query}
 
         grouped: dict[tuple[int, str], int] = {}
         for item in matches:
@@ -478,20 +518,24 @@ class LangGraphAgentService:
                 "Please pick one document in the chat selector and try again."
             )
             return {
+                "rewritten_query": search_query,
                 "clarification_needed": True,
                 "candidate_documents": candidates,
                 "answer": answer,
                 "context": [],
             }
 
-        context = [
+        raw_chunks = [
             f"Document: {item['file_name']}\nContent: {item['content']}"
             for item in matches
         ]
-        # Scan what came back before it reaches any prompt, so the trace can
-        # report it and the planner can be prevented from acting on it.
-        flags = guardrails.scan_for_injection("\n".join(context))
+        # Scan per chunk so a single poisoned chunk can be quarantined when clean
+        # chunks are available, while still flagging the state so side-effecting
+        # tools are stripped by the planner.
+        clean_chunks, flagged_chunks, flags = guardrails.partition_chunks(raw_chunks)
+        context = clean_chunks if clean_chunks else flagged_chunks
         return {
+            "rewritten_query": search_query,
             "context": context,
             "candidate_documents": [],
             "clarification_needed": False,
@@ -630,10 +674,7 @@ class LangGraphAgentService:
             else f"{state.intent_reason} Planner: {reasoning}",
         }
 
-    async def _execute_tool_step(self, state: AgentState, step: PlannedStep) -> ToolCallRecord:
-        if state.user_id is None:
-            raise ValueError("A user id is required to execute workflow tools.")
-
+    def _execute_sync_db_tool(self, state: AgentState, step: PlannedStep) -> ToolCallRecord:
         with SessionLocal() as db:
             owner = db.get(User, state.user_id)
             if owner is None:
@@ -660,6 +701,21 @@ class LangGraphAgentService:
                 subject = str(step.args.get("subject") or "Internal agent workflow update")
                 body = str(step.args.get("body") or f"Workflow request processed: {state.query}")
                 return self.action_service.send_email(db, owner, recipient, subject, body)
+
+        raise ValueError(f"Unsupported sync tool name: {step.tool_name}")
+
+    async def _execute_tool_step(self, state: AgentState, step: PlannedStep) -> ToolCallRecord:
+        if state.user_id is None:
+            raise ValueError("A user id is required to execute workflow tools.")
+
+        if step.tool_name in {"get_data", "create_ticket", "send_email"}:
+            return await asyncio.to_thread(self._execute_sync_db_tool, state, step)
+
+        with SessionLocal() as db:
+            owner = db.get(User, state.user_id)
+            if owner is None:
+                raise ValueError(f"User {state.user_id} not found.")
+
             if step.tool_name == "generate_report":
                 title = str(step.args.get("title") or "AI Generated Internal Report")
                 prompt = str(step.args.get("prompt") or state.query)
@@ -740,6 +796,14 @@ class LangGraphAgentService:
         return {"answer": getattr(response, "content", str(response))}
 
     @staticmethod
+    def _route_after_intent(state: AgentState) -> str:
+        # Greetings need neither retrieval nor tool planning; short-circuiting
+        # saves two LLM round-trips on every greeting.
+        if state.intent == "greeting":
+            return "respond"
+        return "plan_retrieval"
+
+    @staticmethod
     def _route_after_retrieval(state: AgentState) -> str:
         if state.clarification_needed:
             return "respond"
@@ -771,7 +835,14 @@ class LangGraphAgentService:
         graph.add_node("respond", self._respond_node)
 
         graph.set_entry_point("detect_intent")
-        graph.add_edge("detect_intent", "plan_retrieval")
+        graph.add_conditional_edges(
+            "detect_intent",
+            self._route_after_intent,
+            {
+                "respond": "respond",
+                "plan_retrieval": "plan_retrieval",
+            },
+        )
         graph.add_conditional_edges(
             "plan_retrieval",
             lambda state: "retrieve" if state.should_retrieve else "plan_actions",

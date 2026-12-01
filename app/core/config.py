@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     default_notification_email: str = ""
     faiss_index_path: str = str(BASE_DIR / "storage" / "faiss" / "index")
     upload_dir: str = str(BASE_DIR / "storage" / "uploads")
+    max_upload_size_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
     # Hosts with an ephemeral filesystem lose the FAISS index on every restart.
     # Document text lives in the database, so the index can be rebuilt on boot.
     reindex_on_startup: bool = False

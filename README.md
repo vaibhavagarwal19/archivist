@@ -4,7 +4,7 @@ An internal knowledge agent that answers from your own documents — built as a 
 
 [Live demo](https://internal-ai-agents-ui.onrender.com) · FastAPI · LangGraph · FAISS · JWT auth · Streamlit console
 
-**Measured, not asserted:** an evaluation harness scores the intent router against the keyword baseline it falls back to — currently **96.3% vs 37.0%** over 54 labelled cases — and retrieval at **100% hit@4 / 0.93 MRR**. See [evals/](evals/).
+**Measured, not asserted:** an evaluation harness scores the intent router against the keyword baseline it falls back to — **96.3% vs 37.0%** on the 54 cases the prompt was tuned against, and 100% vs 31.0% on 42 held-out cases — and retrieval over a 26-document corpus with near-duplicates at **87.2% hit@1 / 97.9% hit@4 / 0.93 MRR** across 47 questions. A regression gate in CI fails the build if retrieval quality drops. The eval sets are author-written, not real user traffic; [evals/](evals/) says what that does and does not prove.
 
 ```bash
 git clone https://github.com/vaibhavagarwal19/archivist.git
@@ -155,14 +155,15 @@ Redis and Celery are optional. `ENABLE_BACKGROUND_TASKS` defaults to `false`; up
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                                    # 124 tests, ~12s, no network
-python -m evals.run_eval                  # routing + retrieval scores
+pytest                                    # 158 tests, ~6s, no network
+python -m evals.run_eval                  # routing + retrieval scores (intent needs GROQ_API_KEY)
+python -m evals.run_eval --baseline-only --check   # offline regression gate, what CI runs
 ruff check app frontend scripts tests
 alembic upgrade head                      # apply migrations
 alembic revision --autogenerate -m "..."  # after changing a model
 ```
 
-The suite runs against throwaway SQLite and stubs the model and vector store, so it needs no API key and no network. The Streamlit console is covered too, via Streamlit's headless `AppTest` harness with the HTTP layer stubbed. CI runs lint, tests, and a from-scratch migration on every push.
+The suite runs against throwaway SQLite and stubs the model and vector store, so it needs no API key and no network. The Streamlit console is covered too, via Streamlit's headless `AppTest` harness with the HTTP layer stubbed. CI runs lint, tests, a from-scratch migration, and the offline eval regression gate on every push to `master` and every pull request.
 
 ## 6. Running with Docker
 
@@ -180,6 +181,8 @@ Stated plainly, because they are deliberate scope choices rather than oversights
 - **The workflow tools are simulated.** `create_ticket` and `send_email` record a row in `workflow_actions` and report success; no ticketing system or SMTP is wired up. The planning and execution machinery around them is real.
 - **Only text-like uploads are handled properly.** Files are decoded as UTF-8 with errors ignored, so a PDF or `.docx` will be accepted and indexed as garbage rather than rejected.
 - **FAISS is single-node.** Fine for one container; a horizontally scaled deployment wants pgvector or a managed vector database.
+- **Retrieval ignores conversation history.** History informs intent detection and the final answer, but the search itself uses the raw query, so a follow-up like "and who owns that?" searches on those exact words. Rewriting follow-ups into standalone queries is the next planned change.
+- **The eval sets are author-written.** Neither the intent cases nor the synthetic retrieval corpus come from real users, so they are cleaner than real traffic and the scores are likely optimistic. The held-out intent set was written after the prompt. Real queries labelled by someone else would be stronger evidence.
 - **No refresh tokens or RBAC.** Access tokens expire in an hour and every account has identical permissions.
 - **Injection detection is pattern-based.** It catches the common phrasings and is backed by
   recipient validation that does not depend on detection working, but a novel phrasing could
@@ -197,7 +200,7 @@ app/
 ├── schemas/        Pydantic request/response contracts
 ├── services/       Agent, retrieval, guardrails, telemetry, conversations
 └── tasks/          Optional Celery jobs
-evals/              Labelled datasets + scoring harness
+evals/              Labelled datasets, synthetic corpus, scoring harness, CI thresholds
 alembic/            Migrations
 frontend/           Streamlit UI
 samples/            Example documents to upload
