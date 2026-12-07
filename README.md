@@ -70,7 +70,7 @@ Most "chat with your docs" projects are one prompt and one retrieval call. This 
 - **It asks instead of guessing.** When a request says "summarize the uploaded document" and several documents match, `clarify_request` returns the candidate list and asks which one, rather than silently picking the highest-scoring chunk.
 - **Retrieval is scoped per user.** Chunks carry `owner_id` metadata and results are filtered to the caller, so one account's documents can never surface in another's answers.
 - **Retrieved documents are treated as untrusted input.** Document text reaches a planner that can send email and file tickets, so it is delimited and labelled as data, scanned for injection phrasing, and — if flagged — the side-effecting tools are stripped from the plan. Email recipients are validated against addresses the *user* supplied, so an address that appears only inside a document is never contacted. Verified against a live poisoned document.
-- **Conversations have memory.** Turns are persisted per user and thread, so "and who owns that?" resolves against what was actually said.
+- **Conversations have memory and query rewriting.** Turns are persisted per user and thread, and follow-ups like "and who owns that?" are rewritten into standalone search queries (`_rewrite_retrieval_query`) before hitting the vector store.
 - **Every request is costed.** Token counts, an estimated price, and per-step latency are captured across all model calls in a request and surfaced in the UI.
 - **The reasoning is visible.** Responses include the detected intent, confidence, the planner's stated reasoning, the planned tool steps, the retrieved context, and the executed calls. The Streamlit UI renders all of it, which makes the agent debuggable rather than a black box.
 
@@ -192,8 +192,7 @@ Brings up Postgres (`pgvector/pgvector:pg16`), the API on `:8000`, and the UI on
 Stated plainly, because they are deliberate scope choices rather than oversights:
 
 - **Email delivery is simulated; ticketing requires GitHub config.** `send_email` records a row in `workflow_actions` and reports it as queued (no SMTP is wired up). `create_ticket` opens real GitHub Issues when `GITHUB_TOKEN` and `GITHUB_REPO` are set, and otherwise records a local dry-run ticket.
-- **Only text-like uploads are handled properly.** Files are decoded as UTF-8 with errors ignored, so a PDF or `.docx` will be accepted and indexed as garbage rather than rejected.
-- **Retrieval ignores conversation history.** History informs intent detection and the final answer, but the search itself uses the raw query, so a follow-up like "and who owns that?" searches on those exact words. Rewriting follow-ups into standalone queries is the next planned change.
+- **Plain-text uploads only.** Supported formats are UTF-8 `.txt`, `.md`, `.csv`, `.json`, `.log`, `.yaml`, and `.yml`. Binary files such as PDFs and `.docx` are rejected up front with HTTP `415` rather than indexed as garbage.
 - **The eval sets are author-written.** Neither the intent cases nor the synthetic retrieval/RAG-quality corpora come from real users, so they are cleaner than real traffic and the scores are likely optimistic. Real queries labelled by someone else would be stronger evidence.
 - **No refresh tokens or RBAC.** Access tokens expire in an hour and every account has identical permissions.
 - **Injection detection is pattern-based.** It catches the common phrasings and is backed by recipient validation that does not depend on detection working, but a novel phrasing could still slip past the scanner. The enforcement layer is the one to rely on.
@@ -206,9 +205,9 @@ app/
 ├── api/deps.py     Bearer-token authentication
 ├── core/           Settings, logging, password + JWT handling
 ├── db/             Engine, session, startup checks
-├── models/         SQLAlchemy ORM models (including pgvector DocumentChunk)
+├── models/         SQLAlchemy ORM models (pgvector DocumentChunk, LangGraph checkpoints)
 ├── schemas/        Pydantic request/response contracts
-├── services/       Agent, pgvector/FAISS + hybrid retrieval, guardrails, telemetry, conversations
+├── services/       Agent, SQLAlchemy checkpointer, pgvector/FAISS + hybrid retrieval, guardrails, telemetry
 └── tasks/          Optional Celery jobs
 evals/              Labelled datasets, synthetic corpus, RAG quality suite, scoring harness, CI thresholds
 alembic/            Migrations
