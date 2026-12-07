@@ -53,11 +53,14 @@ class Settings(BaseSettings):
     github_token: str = ""
     github_repo: str = ""
     github_api_base_url: str = "https://api.github.com"
+    # Vector storage backend: "auto" selects pgvector on PostgreSQL and FAISS on SQLite.
+    vector_store_backend: str = "auto"
+    embedding_dimensions: int = Field(default=384, ge=1)
     faiss_index_path: str = str(BASE_DIR / "storage" / "faiss" / "index")
     upload_dir: str = str(BASE_DIR / "storage" / "uploads")
     max_upload_size_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
     # Hosts with an ephemeral filesystem lose the FAISS index on every restart.
-    # Document text lives in the database, so the index can be rebuilt on boot.
+    # Not needed with pgvector because vectors live durably in PostgreSQL.
     reindex_on_startup: bool = False
 
     cors_origins: list[str] = ["http://localhost:3000", "http://localhost:8000", "http://localhost:8501"]

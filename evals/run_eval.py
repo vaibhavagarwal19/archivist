@@ -145,7 +145,7 @@ def _build_index(corpus_dir: Path, tmp: Path):
     from app.services.vector_store import VectorStoreService
     from app.utils.text import chunk_text
 
-    store = VectorStoreService()
+    store = VectorStoreService(backend="faiss")
     store.index_path = tmp / "index"
     store.index_path.parent.mkdir(parents=True, exist_ok=True)
 

@@ -13,6 +13,7 @@ from app.db.base import Base
 from app.models import (  # noqa: F401
     conversation,
     document,
+    document_chunk,
     report,
     user,
     workflow_action,

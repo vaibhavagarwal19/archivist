@@ -44,10 +44,12 @@ services:
         value: fastembed
       - key: EMBEDDING_MODEL
         value: BAAI/bge-small-en-v1.5
-      # The free plan has no persistent disk, so the index is rebuilt from
-      # Postgres on every boot.
+      # Persist embeddings directly in PostgreSQL via pgvector so redeploys no
+      # longer lose the vector index on Render's ephemeral filesystem.
+      - key: VECTOR_STORE_BACKEND
+        value: pgvector
       - key: REINDEX_ON_STARTUP
-        value: "true"
+        value: "false"
       - key: ENABLE_BACKGROUND_TASKS
         value: "false"
       # Tracing activates once LANGSMITH_API_KEY is set in the dashboard;

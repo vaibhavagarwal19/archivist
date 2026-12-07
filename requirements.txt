@@ -29,6 +29,7 @@ langgraph==0.3.21
 # Retrieval
 faiss-cpu==1.10.0
 fastembed==0.7.1
+pgvector==0.3.6
 
 # Background jobs (optional at runtime)
 celery==5.4.0

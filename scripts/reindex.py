@@ -16,8 +16,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import shutil
-from pathlib import Path
 
 from sqlalchemy import select
 
@@ -31,13 +29,12 @@ from app.utils.text import chunk_text
 def reindex(user_id: int | None = None, drop_existing: bool = True) -> tuple[int, int]:
     """Re-embed stored documents. Returns (documents, chunks)."""
     settings = get_settings()
-    index_path = Path(settings.faiss_index_path)
-
-    if drop_existing and index_path.exists():
-        shutil.rmtree(index_path)
-        print(f"Removed existing index at {index_path}")
-
     store = VectorStoreService()
+
+    if drop_existing:
+        removed = store.clear(owner_id=user_id if store.backend == "pgvector" else None)
+        if removed:
+            print(f"Cleared existing {store.backend} index ({removed} removed)")
 
     with SessionLocal() as db:
         query = select(Document).order_by(Document.id)
