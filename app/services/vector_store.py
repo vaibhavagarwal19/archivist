@@ -18,6 +18,11 @@ from app.core.config import get_settings
 from app.core.exceptions import ServiceConfigurationError
 from app.db.session import SessionLocal
 from app.models.document_chunk import DocumentChunk
+from app.services.hybrid_retrieval import (
+    bm25_rank,
+    reciprocal_rank_fusion,
+    rerank_candidates,
+)
 
 
 def build_embeddings(settings=None):
@@ -99,9 +104,23 @@ _INDEX_LOCK = threading.RLock()
 
 
 class VectorStoreService:
-    def __init__(self, backend: str | None = None) -> None:
+    def __init__(
+        self,
+        backend: str | None = None,
+        *,
+        hybrid_enabled: bool | None = None,
+        reranker_enabled: bool | None = None,
+    ) -> None:
         settings = get_settings()
         self.backend = resolve_vector_backend(settings, explicit_backend=backend)
+        self.hybrid_enabled = (
+            settings.hybrid_search_enabled if hybrid_enabled is None else hybrid_enabled
+        )
+        self.reranker_enabled = (
+            settings.reranker_enabled if reranker_enabled is None else reranker_enabled
+        )
+        self.reranker_model = settings.reranker_model
+        self.candidate_k = settings.retrieval_candidate_k
         self.index_path = Path(settings.faiss_index_path)
         if self.backend == "faiss":
             self.index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,7 +183,12 @@ class VectorStoreService:
         k: int = 4,
         owner_id: int | None = None,
         document_id: int | None = None,
+        *,
+        use_hybrid: bool = False,
+        candidate_k: int = 16,
     ) -> list[dict[str, Any]]:
+        fetch_limit = max(k, candidate_k) if use_hybrid else k
+
         with _INDEX_LOCK:
             store = self._load_store()
             if store is None:
@@ -182,22 +206,53 @@ class VectorStoreService:
 
             raw_results = store.similarity_search_with_score(
                 query,
-                k=k,
+                k=fetch_limit,
                 filter=matches,
                 # Widen the candidate pool the filter is applied to; without this
                 # FAISS still only considers its own small default window.
-                fetch_k=max(k * 25, 100),
+                fetch_k=max(fetch_limit * 25, 100),
             )
-        trimmed = [{"document": doc, "score": score} for doc, score in raw_results][:k]
-        return [
-            {
-                "document_id": int(item["document"].metadata.get("document_id", 0) or 0),
-                "file_name": item["document"].metadata.get("file_name", "unknown"),
-                "content": item["document"].page_content,
-                "score": float(item["score"]),
-            }
-            for item in trimmed
-        ]
+            dense_results = [
+                {
+                    "document_id": int(doc.metadata.get("document_id", 0) or 0),
+                    "file_name": doc.metadata.get("file_name", "unknown"),
+                    "content": doc.page_content,
+                    "score": float(score),
+                }
+                for doc, score in raw_results
+            ][:fetch_limit]
+
+            if not use_hybrid:
+                return dense_results[:k]
+
+            # Gather all tenant-scoped chunks from the FAISS docstore for BM25.
+            docstore_pool: list[dict[str, Any]] = []
+            index_map = getattr(store, "index_to_docstore_id", None)
+            docstore = getattr(store, "docstore", None)
+            if index_map and docstore is not None:
+                for docstore_id in index_map.values():
+                    doc = docstore.search(docstore_id)
+                    metadata = getattr(doc, "metadata", None)
+                    if not isinstance(metadata, dict) or not matches(metadata):
+                        continue
+                    docstore_pool.append(
+                        {
+                            "document_id": int(metadata.get("document_id", 0) or 0),
+                            "file_name": metadata.get("file_name", "unknown"),
+                            "content": getattr(doc, "page_content", ""),
+                            "score": 0.0,
+                        }
+                    )
+
+        if not docstore_pool:
+            return dense_results[:fetch_limit]
+
+        lexical_results = bm25_rank(query, docstore_pool, top_k=fetch_limit)
+        return reciprocal_rank_fusion(
+            dense_results,
+            lexical_results,
+            top_k=fetch_limit,
+        )
 
     # ------------------------------------------------------------------
     # pgvector (PostgreSQL) backend helpers
@@ -244,7 +299,11 @@ class VectorStoreService:
         k: int = 4,
         owner_id: int | None = None,
         document_id: int | None = None,
+        *,
+        use_hybrid: bool = False,
+        candidate_k: int = 16,
     ) -> list[dict[str, Any]]:
+        fetch_limit = max(k, candidate_k) if use_hybrid else k
         query_vector = [float(v) for v in self.embeddings.embed_query(query)]
 
         with SessionLocal() as db:
@@ -256,9 +315,9 @@ class VectorStoreService:
                     stmt = stmt.where(DocumentChunk.owner_id == owner_id)
                 if document_id is not None:
                     stmt = stmt.where(DocumentChunk.document_id == document_id)
-                stmt = stmt.order_by(distance_expr.asc()).limit(k)
+                stmt = stmt.order_by(distance_expr.asc()).limit(fetch_limit)
                 rows = db.execute(stmt).all()
-                return [
+                dense_results = [
                     {
                         "document_id": int(chunk.document_id),
                         "file_name": chunk.file_name,
@@ -267,29 +326,62 @@ class VectorStoreService:
                     }
                     for chunk, distance in rows
                 ]
+            else:
+                # SQLite fallback when pgvector backend is explicitly exercised in tests.
+                stmt = select(DocumentChunk)
+                if owner_id is not None:
+                    stmt = stmt.where(DocumentChunk.owner_id == owner_id)
+                if document_id is not None:
+                    stmt = stmt.where(DocumentChunk.document_id == document_id)
+                chunks = list(db.scalars(stmt))
+                scored = [
+                    (chunk, _cosine_distance(query_vector, chunk.embedding))
+                    for chunk in chunks
+                ]
+                scored.sort(key=lambda item: item[1])
+                dense_results = [
+                    {
+                        "document_id": int(chunk.document_id),
+                        "file_name": chunk.file_name,
+                        "content": chunk.content,
+                        "score": float(distance),
+                    }
+                    for chunk, distance in scored[:fetch_limit]
+                ]
 
-            # SQLite fallback when pgvector backend is explicitly exercised in tests.
-            stmt = select(DocumentChunk)
+            if not use_hybrid:
+                return dense_results[:k]
+
+            # Tenant-scoped lexical pool for BM25 fusion.
+            lexical_stmt = select(
+                DocumentChunk.document_id,
+                DocumentChunk.file_name,
+                DocumentChunk.content,
+            )
             if owner_id is not None:
-                stmt = stmt.where(DocumentChunk.owner_id == owner_id)
+                lexical_stmt = lexical_stmt.where(DocumentChunk.owner_id == owner_id)
             if document_id is not None:
-                stmt = stmt.where(DocumentChunk.document_id == document_id)
-            chunks = list(db.scalars(stmt))
+                lexical_stmt = lexical_stmt.where(DocumentChunk.document_id == document_id)
+            lexical_rows = db.execute(lexical_stmt.limit(2000)).all()
 
-        scored = [
-            (chunk, _cosine_distance(query_vector, chunk.embedding))
-            for chunk in chunks
-        ]
-        scored.sort(key=lambda item: item[1])
-        return [
+        lexical_pool = [
             {
-                "document_id": int(chunk.document_id),
-                "file_name": chunk.file_name,
-                "content": chunk.content,
-                "score": float(distance),
+                "document_id": int(doc_id),
+                "file_name": file_name,
+                "content": content,
+                "score": 0.0,
             }
-            for chunk, distance in scored[:k]
+            for doc_id, file_name, content in lexical_rows
         ]
+        if not lexical_pool:
+            return dense_results[:fetch_limit]
+
+        lexical_results = bm25_rank(query, lexical_pool, top_k=fetch_limit)
+        return reciprocal_rank_fusion(
+            dense_results,
+            lexical_results,
+            top_k=fetch_limit,
+        )
 
     # ------------------------------------------------------------------
     # Public interface
@@ -326,17 +418,41 @@ class VectorStoreService:
         k: int = 4,
         owner_id: int | None = None,
         document_id: int | None = None,
+        *,
+        use_hybrid: bool | None = None,
+        use_reranker: bool | None = None,
     ) -> list[dict[str, Any]]:
+        # Default to False when tests monkeypatch __init__ to a no-op so
+        # unit tests stubbing _load_store keep deterministic dense behaviour.
+        hybrid = getattr(self, "hybrid_enabled", False) if use_hybrid is None else use_hybrid
+        rerank = getattr(self, "reranker_enabled", False) if use_reranker is None else use_reranker
+        candidate_k = max(k, getattr(self, "candidate_k", 16)) if (hybrid or rerank) else k
+        reranker_model = getattr(self, "reranker_model", "Xenova/ms-marco-MiniLM-L-6-v2")
+
         if self._active_backend == "pgvector":
-            return self._pg_search_chunks(
+            candidates = self._pg_search_chunks(
                 query,
-                k=k,
+                k=candidate_k,
                 owner_id=owner_id,
                 document_id=document_id,
+                use_hybrid=hybrid,
+                candidate_k=candidate_k,
             )
-        return self._faiss_search_chunks(
-            query,
-            k=k,
-            owner_id=owner_id,
-            document_id=document_id,
-        )
+        else:
+            candidates = self._faiss_search_chunks(
+                query,
+                k=candidate_k,
+                owner_id=owner_id,
+                document_id=document_id,
+                use_hybrid=hybrid,
+                candidate_k=candidate_k,
+            )
+
+        if rerank and len(candidates) > 1:
+            return rerank_candidates(
+                query,
+                candidates,
+                top_k=k,
+                model_name=reranker_model,
+            )
+        return candidates[:k]

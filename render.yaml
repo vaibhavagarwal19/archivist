@@ -48,6 +48,12 @@ services:
       # longer lose the vector index on Render's ephemeral filesystem.
       - key: VECTOR_STORE_BACKEND
         value: pgvector
+      - key: HYBRID_SEARCH_ENABLED
+        value: "true"
+      - key: RERANKER_ENABLED
+        value: "true"
+      - key: RERANKER_MODEL
+        value: Xenova/ms-marco-MiniLM-L-6-v2
       - key: REINDEX_ON_STARTUP
         value: "false"
       - key: ENABLE_BACKGROUND_TASKS

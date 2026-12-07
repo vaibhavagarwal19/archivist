@@ -158,15 +158,29 @@ def _build_index(corpus_dir: Path, tmp: Path):
     return store
 
 
-def eval_retrieval(cases: list[dict], k: int = 4) -> dict:
+_RETRIEVAL_MODES: dict[str, tuple[bool, bool]] = {
+    "dense": (False, False),
+    "hybrid": (True, False),
+    "hybrid_rerank": (True, True),
+}
+
+
+def eval_retrieval(cases: list[dict], k: int = 4, mode: str = "hybrid_rerank") -> dict:
     """Index the sample corpus into a throwaway index and measure hit@k / MRR."""
+    use_hybrid, use_reranker = _RETRIEVAL_MODES[mode]
     tmp = Path(tempfile.mkdtemp(prefix="eval-index-"))
     try:
         store = _build_index(CORPUS, tmp)
 
         rows, reciprocal_ranks = [], []
         for case in cases:
-            results = store.search_chunks(case["query"], k=k, owner_id=1)
+            results = store.search_chunks(
+                case["query"],
+                k=k,
+                owner_id=1,
+                use_hybrid=use_hybrid,
+                use_reranker=use_reranker,
+            )
             names = [r["file_name"] for r in results]
             expected = set(case["expected_documents"])
 
@@ -187,6 +201,7 @@ def eval_retrieval(cases: list[dict], k: int = 4) -> dict:
         return {
             "suite": "retrieval",
             "key": "retrieval",
+            "mode": mode,
             "cases": len(rows),
             "k": k,
             f"hit_at_{k}": hits / len(rows),
@@ -197,7 +212,12 @@ def eval_retrieval(cases: list[dict], k: int = 4) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def eval_retrieval_hard(cases: list[dict], k: int = 4) -> dict:
+def eval_retrieval_hard(
+    cases: list[dict],
+    k: int = 4,
+    mode: str = "hybrid_rerank",
+    store=None,
+) -> dict:
     """Score retrieval on the synthetic corpus at document and fact level.
 
     hit@1       the top chunk comes from an expected document
@@ -208,13 +228,22 @@ def eval_retrieval_hard(cases: list[dict], k: int = 4) -> dict:
                 chunk. Stricter than hit@k: the right file can come back with
                 the wrong paragraph.
     """
-    tmp = Path(tempfile.mkdtemp(prefix="eval-hard-index-"))
+    use_hybrid, use_reranker = _RETRIEVAL_MODES[mode]
+    tmp = None if store is not None else Path(tempfile.mkdtemp(prefix="eval-hard-index-"))
     try:
-        store = _build_index(HARD_CORPUS, tmp)
+        active_store = store if store is not None else _build_index(HARD_CORPUS, tmp)
 
-        rows = []
+        rows, latencies_ms = [], []
         for case in cases:
-            results = store.search_chunks(case["query"], k=k, owner_id=1)
+            started = time.perf_counter()
+            results = active_store.search_chunks(
+                case["query"],
+                k=k,
+                owner_id=1,
+                use_hybrid=use_hybrid,
+                use_reranker=use_reranker,
+            )
+            latencies_ms.append((time.perf_counter() - started) * 1000.0)
             names = [r["file_name"] for r in results]
             expected = case["expected_documents"]
             multi = case["category"] == "multi_doc"
@@ -258,13 +287,29 @@ def eval_retrieval_hard(cases: list[dict], k: int = 4) -> dict:
         return {
             "suite": "retrieval_hard",
             "key": "retrieval_hard",
+            "mode": mode,
             "cases": len(rows),
             "k": k,
             "documents": len(list(HARD_CORPUS.glob("*.txt"))),
+            "latency_p50_ms": round(statistics.median(latencies_ms), 1) if latencies_ms else None,
             **summarise(rows),
             "per_category": {c: summarise(rs) for c, rs in sorted(by_category.items())},
             "rows": rows,
         }
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def eval_retrieval_hard_compare(cases: list[dict], k: int = 4) -> list[dict]:
+    """Benchmark dense vs. hybrid vs. hybrid+reranker over the same built index."""
+    tmp = Path(tempfile.mkdtemp(prefix="eval-hard-compare-"))
+    try:
+        store = _build_index(HARD_CORPUS, tmp)
+        return [
+            eval_retrieval_hard(cases, k=k, mode=mode, store=store)
+            for mode in ("dense", "hybrid", "hybrid_rerank")
+        ]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -329,14 +374,17 @@ def render(report: dict) -> None:
 
     else:
         k = report["k"]
+        mode_tag = f" [{report['mode']}]" if report.get("mode") else ""
         print(
-            f"\n{'=' * 62}\nRETRIEVAL HARD  ({report['cases']} cases, "
+            f"\n{'=' * 62}\nRETRIEVAL HARD{mode_tag}  ({report['cases']} cases, "
             f"{report['documents']} documents, k={k})\n{'=' * 62}"
         )
         print(f"  hit@1        : {report['hit_at_1']:.1%}")
         print(f"  hit@{k}        : {report[f'hit_at_{k}']:.1%}")
         print(f"  MRR          : {report['mrr']}")
         print(f"  fact recall@{k}: {report[f'fact_recall_at_{k}']:.1%}")
+        if report.get("latency_p50_ms") is not None:
+            print(f"  latency p50  : {report['latency_p50_ms']} ms")
         print(f"\n  {'category':<16} {'n':>3}  {'hit@1':>6}  {f'hit@{k}':>6}  {'MRR':>5}  {'fact':>6}")
         for category, s in report["per_category"].items():
             print(
@@ -351,6 +399,22 @@ def render(report: dict) -> None:
                 print(f"    {r['id']} [{kind}]  expected {r['expected']}  got {r['retrieved']}")
                 if r["missing_facts"]:
                     print(f"        missing: {r['missing_facts']}")
+
+
+def render_retrieval_comparison(reports: list[dict]) -> None:
+    """Print side-by-side metrics when comparing dense vs hybrid vs reranked."""
+    hard = [r for r in reports if r["suite"] == "retrieval_hard" and r.get("mode")]
+    if len(hard) < 2:
+        return
+    k = hard[0]["k"]
+    print(f"\n{'=' * 62}\nRETRIEVAL COMPARISON (retrieval_hard, k={k})\n{'=' * 62}")
+    print(f"  {'mode':<15} {'hit@1':>7}  {f'hit@{k}':>7}  {'MRR':>6}  {'fact':>7}  {'p50 ms':>7}")
+    for r in hard:
+        lat = f"{r['latency_p50_ms']:.1f}" if r.get("latency_p50_ms") is not None else "n/a"
+        print(
+            f"  {r['mode']:<15} {r['hit_at_1']:>6.1%}  {r[f'hit_at_{k}']:>6.1%}"
+            f"  {r['mrr']:>6.3f}  {r[f'fact_recall_at_{k}']:>6.1%}  {lat:>7}"
+        )
 
 
 def render_generalisation(reports: list[dict]) -> None:
@@ -371,6 +435,12 @@ def main() -> None:
     parser.add_argument(
         "--suite", choices=["intent", "retrieval", "retrieval_hard", "all"], default="all"
     )
+    parser.add_argument(
+        "--retrieval-mode",
+        choices=["dense", "hybrid", "hybrid_rerank", "compare"],
+        default="hybrid_rerank",
+        help="Retrieval pipeline to benchmark (compare runs dense, hybrid, and hybrid_rerank)",
+    )
     parser.add_argument("--baseline-only", action="store_true", help="Skip LLM calls")
     parser.add_argument("--k", type=int, default=4)
     parser.add_argument("--json", type=Path, help="Write full results to this file")
@@ -386,12 +456,17 @@ def main() -> None:
         reports.append(asyncio.run(eval_intent(load(INTENT_SET), "dev", args.baseline_only)))
         reports.append(asyncio.run(eval_intent(load(HELDOUT_SET), "heldout", args.baseline_only)))
     if args.suite in ("retrieval", "all"):
-        reports.append(eval_retrieval(load(RETRIEVAL_SET), k=args.k))
+        mode = "hybrid_rerank" if args.retrieval_mode == "compare" else args.retrieval_mode
+        reports.append(eval_retrieval(load(RETRIEVAL_SET), k=args.k, mode=mode))
     if args.suite in ("retrieval_hard", "all"):
-        reports.append(eval_retrieval_hard(load(HARD_SET), k=args.k))
+        if args.retrieval_mode == "compare":
+            reports.extend(eval_retrieval_hard_compare(load(HARD_SET), k=args.k))
+        else:
+            reports.append(eval_retrieval_hard(load(HARD_SET), k=args.k, mode=args.retrieval_mode))
 
     for report in reports:
         render(report)
+    render_retrieval_comparison(reports)
     render_generalisation(reports)
 
     if args.json:

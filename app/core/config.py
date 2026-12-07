@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     # Vector storage backend: "auto" selects pgvector on PostgreSQL and FAISS on SQLite.
     vector_store_backend: str = "auto"
     embedding_dimensions: int = Field(default=384, ge=1)
+    # Hybrid retrieval (BM25 + dense RRF) and lightweight ONNX cross-encoder reranking.
+    hybrid_search_enabled: bool = True
+    reranker_enabled: bool = True
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    retrieval_candidate_k: int = Field(default=16, ge=4)
     faiss_index_path: str = str(BASE_DIR / "storage" / "faiss" / "index")
     upload_dir: str = str(BASE_DIR / "storage" / "uploads")
     max_upload_size_bytes: int = Field(default=5 * 1024 * 1024, ge=1)

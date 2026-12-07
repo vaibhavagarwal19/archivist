@@ -104,7 +104,11 @@ class TestEmbeddingVectorColumnType:
 class TestPgVectorOperations:
     def _make_service(self, monkeypatch) -> VectorStoreService:
         monkeypatch.setattr("app.services.vector_store.get_embeddings", lambda: _FakeEmbeddings())
-        return VectorStoreService(backend="pgvector")
+        return VectorStoreService(
+            backend="pgvector",
+            hybrid_enabled=False,
+            reranker_enabled=False,
+        )
 
     def test_add_and_search_ranks_by_cosine_similarity(self, monkeypatch):
         service = self._make_service(monkeypatch)
