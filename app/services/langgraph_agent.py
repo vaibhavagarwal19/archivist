@@ -185,28 +185,34 @@ class LangGraphAgentService:
                 last_error = exc
                 continue
 
-            with telemetry.record(schema.__name__) as capture:
-                outcome = await structured.ainvoke(messages)
-                if isinstance(outcome, dict):
-                    raw = outcome.get("raw")
-                    if raw is not None:
-                        capture(raw)
-                    parsed = outcome.get("parsed")
-                    parsing_error = outcome.get("parsing_error")
-                    if parsing_error is not None:
-                        last_error = parsing_error
+            try:
+                with telemetry.record(schema.__name__) as capture:
+                    outcome = await structured.ainvoke(messages)
+                    if isinstance(outcome, dict):
+                        raw = outcome.get("raw")
+                        if raw is not None:
+                            capture(raw)
+                        parsed = outcome.get("parsed")
+                        parsing_error = outcome.get("parsing_error")
+                        if parsing_error is not None:
+                            last_error = parsing_error
+                            continue
+                        if isinstance(parsed, schema):
+                            return parsed
+                        if parsed is not None:
+                            return schema.model_validate(parsed)
+                        last_error = ValueError(
+                            f"Structured output returned empty payload for {schema.__name__}"
+                        )
                         continue
-                    if isinstance(parsed, schema):
-                        return parsed
-                    if parsed is not None:
-                        return schema.model_validate(parsed)
-                    last_error = ValueError(f"Structured output returned empty payload for {schema.__name__}")
-                    continue
 
-                capture(outcome)
-                if isinstance(outcome, schema):
-                    return outcome
-                return schema.model_validate(outcome)
+                    capture(outcome)
+                    if isinstance(outcome, schema):
+                        return outcome
+                    return schema.model_validate(outcome)
+            except Exception as exc:
+                last_error = exc
+                continue
 
         raise last_error or ValueError(f"Strict structured output failed for {schema.__name__}")
 

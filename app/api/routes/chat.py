@@ -73,8 +73,6 @@ async def stream_chat_with_agent(
     history = conversations.recent_messages(db, current_user, thread_id)
 
     async def event_generator() -> AsyncIterator[str]:
-        final_payload: dict | None = None
-        approval_required = False
         try:
             async for item in get_agent_service().run_stream(
                 payload.query,
@@ -88,23 +86,22 @@ async def stream_chat_with_agent(
                 data = item["data"]
                 if event_name in {"done", "approval_required"}:
                     data["thread_id"] = thread_id
-                    final_payload = data
-                    approval_required = event_name == "approval_required"
+                    # Persist BEFORE yielding the terminal SSE event so history is
+                    # committed even if the client disconnects immediately on `done`
+                    # or fires an immediate follow-up / approve call.
+                    conversations.append(db, current_user, thread_id, "user", payload.query)
+                    if event_name == "done":
+                        conversations.append(
+                            db,
+                            current_user,
+                            thread_id,
+                            "assistant",
+                            str(data.get("answer", "")),
+                        )
                 yield _format_sse(event_name, data)
         except Exception as exc:
             yield _format_sse("error", {"detail": str(exc)})
             return
-
-        if final_payload is not None:
-            conversations.append(db, current_user, thread_id, "user", payload.query)
-            if not approval_required:
-                conversations.append(
-                    db,
-                    current_user,
-                    thread_id,
-                    "assistant",
-                    str(final_payload.get("answer", "")),
-                )
 
     return StreamingResponse(
         event_generator(),

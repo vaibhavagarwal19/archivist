@@ -163,17 +163,28 @@ def iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str, dict[str, Any]]
         line = raw_line.rstrip("\r\n")
         if not line:
             if data_lines:
-                payload = json.loads("\n".join(data_lines))
+                raw_data = "\n".join(data_lines)
+                try:
+                    payload = json.loads(raw_data)
+                except json.JSONDecodeError:
+                    payload = {"raw": raw_data}
                 yield event_name, payload
                 event_name = "message"
                 data_lines = []
+            continue
+        if line.startswith(":"):
             continue
         if line.startswith("event:"):
             event_name = line.partition(":")[2].strip() or "message"
         elif line.startswith("data:"):
             data_lines.append(line.partition(":")[2].strip())
     if data_lines:
-        yield event_name, json.loads("\n".join(data_lines))
+        raw_data = "\n".join(data_lines)
+        try:
+            payload = json.loads(raw_data)
+        except json.JSONDecodeError:
+            payload = {"raw": raw_data}
+        yield event_name, payload
 
 
 def set_message(message_type: str, text: str) -> None:
@@ -541,7 +552,7 @@ def stream_chat_response(prompt: str) -> dict[str, Any]:
                 try:
                     detail = response.json().get("detail")
                 except Exception:
-                    detail = response.text
+                    detail = (response.text or "")[:300]
                 raise RuntimeError(detail or "Streaming request failed.")
 
             for event_name, data in iter_sse_events(response.iter_lines(decode_unicode=True)):

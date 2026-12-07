@@ -387,6 +387,8 @@ class VectorStoreService:
     # Public interface
     # ------------------------------------------------------------------
     def add_documents(self, texts: list[str], metadatas: list[dict]) -> None:
+        if not texts:
+            return
         if self._active_backend == "pgvector":
             self._pg_add_documents(texts, metadatas)
             return
@@ -422,6 +424,8 @@ class VectorStoreService:
         use_hybrid: bool | None = None,
         use_reranker: bool | None = None,
     ) -> list[dict[str, Any]]:
+        if k <= 0 or not (query or "").strip():
+            return []
         # Default to False when tests monkeypatch __init__ to a no-op so
         # unit tests stubbing _load_store keep deterministic dense behaviour.
         hybrid = getattr(self, "hybrid_enabled", False) if use_hybrid is None else use_hybrid
