@@ -65,7 +65,7 @@ Most "chat with your docs" projects are one prompt and one retrieval call. This 
 
 - **Strict Pydantic structured outputs with deterministic fallbacks.** Intent classification, retrieval planning, and action planning use schema-constrained Pydantic structured outputs — and each falls back to keyword heuristics when the model is unavailable or returns unparseable output. The agent degrades instead of failing. These fallbacks are pure functions covered by offline tests.
 - **Hybrid search with cross-encoder reranking.** Retrieval combines dense vector similarity (`pgvector` on PostgreSQL, `FAISS` fallback on SQLite) with BM25 lexical matching via Reciprocal Rank Fusion (RRF), then reranks candidates with an in-process ONNX cross-encoder (`Xenova/ms-marco-MiniLM-L-6-v2`).
-- **Human-in-the-loop (HITL) approval for side-effecting tools.** Actions like `create_ticket` and `send_email` pause the graph and surface an `approval_required` state until the user approves or rejects them via `POST /api/v1/chat/{thread_id}/approve` or the Streamlit UI.
+- **Human-in-the-loop (HITL) approval with persistent checkpointing.** Actions like `create_ticket` and `send_email` pause the graph and persist state to SQLite/PostgreSQL via `SQLAlchemyCheckpointSaver`, so pending `approval_required` threads survive server restarts and multi-worker deployments until approved or rejected via `POST /api/v1/chat/{thread_id}/approve` or the Streamlit UI.
 - **Real-time SSE token streaming.** `POST /api/v1/chat/stream` streams graph step updates, response tokens, and terminal `done` or `approval_required` events over Server-Sent Events, persisting conversation history before emitting the terminal event.
 - **It asks instead of guessing.** When a request says "summarize the uploaded document" and several documents match, `clarify_request` returns the candidate list and asks which one, rather than silently picking the highest-scoring chunk.
 - **Retrieval is scoped per user.** Chunks carry `owner_id` metadata and results are filtered to the caller, so one account's documents can never surface in another's answers.
@@ -164,7 +164,7 @@ Redis and Celery are optional. `ENABLE_BACKGROUND_TASKS` defaults to `false`; up
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                                             # 206 tests, no network
+pytest                                             # 209 tests, no network
 python -m evals.run_eval                           # all eval suites (intent + RAG LLM need GROQ_API_KEY)
 python -m evals.run_eval --suite retrieval_hard --retrieval-mode compare
 python -m evals.run_eval --suite rag_quality --judge llm

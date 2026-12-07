@@ -8,7 +8,6 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
@@ -18,6 +17,7 @@ from app.db.session import SessionLocal
 from app.models.user import User
 from app.schemas.chat import CandidateDocument, ChatResponse, PlannedStep, ToolCallRecord
 from app.services import guardrails, telemetry
+from app.services.checkpoint_saver import SQLAlchemyCheckpointSaver
 from app.services.internal_action_service import InternalActionService
 from app.services.langchain_factory import get_langchain_chat_model
 from app.services.report_service import ReportService
@@ -164,7 +164,7 @@ class LangGraphAgentService:
         self.action_service = InternalActionService()
         self.report_service = ReportService()
         self.summary_service = SummaryService()
-        self.checkpointer = MemorySaver()
+        self.checkpointer = SQLAlchemyCheckpointSaver()
         self.graph = self._build_graph()
 
     async def _invoke_structured_native(
