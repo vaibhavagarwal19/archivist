@@ -144,7 +144,13 @@ def test_check_thresholds_skips_unmeasured_metrics():
 
 def test_threshold_file_is_sane():
     thresholds = json.loads(THRESHOLDS.read_text())
-    assert set(thresholds) <= {"intent_dev", "intent_heldout", "retrieval", "retrieval_hard"}
+    assert set(thresholds) <= {
+        "intent_dev",
+        "intent_heldout",
+        "retrieval",
+        "retrieval_hard",
+        "rag_quality",
+    }
     for metrics in thresholds.values():
         for metric, minimum in metrics.items():
             assert 0.0 <= minimum <= 1.0, f"{metric} minimum {minimum} is not a fraction"

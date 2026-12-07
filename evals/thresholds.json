@@ -16,5 +16,10 @@
     "hit_at_4": 0.95,
     "mrr": 0.90,
     "fact_recall_at_4": 0.95
+  },
+  "rag_quality": {
+    "faithfulness": 0.85,
+    "context_precision": 0.80,
+    "context_recall": 0.85
   }
 }

@@ -47,6 +47,7 @@ INTENT_SET = EVAL_DIR / "dataset.jsonl"
 HELDOUT_SET = EVAL_DIR / "heldout_dataset.jsonl"
 RETRIEVAL_SET = EVAL_DIR / "retrieval_dataset.jsonl"
 HARD_SET = EVAL_DIR / "retrieval_hard_dataset.jsonl"
+RAG_QUALITY_SET = EVAL_DIR / "rag_quality_dataset.jsonl"
 THRESHOLDS = EVAL_DIR / "thresholds.json"
 CORPUS = Path(__file__).resolve().parents[1] / "samples"
 HARD_CORPUS = EVAL_DIR / "corpus"
@@ -314,6 +315,37 @@ def eval_retrieval_hard_compare(cases: list[dict], k: int = 4) -> list[dict]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def eval_rag_quality_suite(
+    cases: list[dict],
+    *,
+    k: int = 4,
+    mode: str = "hybrid_rerank",
+    judge: str = "auto",
+    baseline_only: bool = False,
+) -> dict:
+    """Evaluate Faithfulness, Context Precision, and Context Recall end-to-end."""
+    from app.services.langchain_factory import get_langchain_chat_model
+    from evals.rag_eval import evaluate_rag_quality
+
+    tmp = Path(tempfile.mkdtemp(prefix="eval-rag-quality-"))
+    try:
+        store = _build_index(HARD_CORPUS, tmp)
+        model = None if baseline_only else get_langchain_chat_model(temperature=0)
+        return asyncio.run(
+            evaluate_rag_quality(
+                cases,
+                store=store,
+                model=model,
+                k=k,
+                mode=mode,
+                judge=judge,
+                baseline_only=baseline_only,
+            )
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Regression check
 # ---------------------------------------------------------------------------
@@ -371,6 +403,36 @@ def render(report: dict) -> None:
             print(f"\n  missed ({len(misses)}):")
             for r in misses:
                 print(f"    {r['id']}  expected {r['expected']}  got {r['retrieved']}")
+
+    elif report["suite"] == "rag_quality":
+        k = report["k"]
+        print(
+            f"\n{'=' * 62}\nRAG QUALITY [{report['mode']} | judge={report['judge']}]  "
+            f"({report['cases']} cases, k={k})\n{'=' * 62}"
+        )
+        print(f"  faithfulness      : {report['faithfulness']:.3f}")
+        print(f"  context_precision : {report['context_precision']:.3f}")
+        print(f"  context_recall    : {report['context_recall']:.3f}")
+        if report.get("latency_p50_ms") is not None:
+            print(f"  latency p50       : {report['latency_p50_ms']} ms")
+        print(f"\n  {'category':<16} {'n':>3}  {'faith':>6}  {'prec':>6}  {'recall':>6}")
+        for category, s in report["per_category"].items():
+            print(
+                f"  {category:<16} {s['n']:>3}  {s['faithfulness']:>6.3f}  "
+                f"{s['context_precision']:>6.3f}  {s['context_recall']:>6.3f}"
+            )
+        low = [
+            r for r in report["rows"]
+            if min(r["faithfulness"], r["context_precision"], r["context_recall"]) < 0.8
+        ]
+        if low:
+            print(f"\n  lowest-scoring cases ({len(low)}):")
+            for r in low[:5]:
+                print(
+                    f"    {r['id']}  faith={r['faithfulness']:.2f} "
+                    f"prec={r['context_precision']:.2f} recall={r['context_recall']:.2f}  "
+                    f"{r['query'][:46]}"
+                )
 
     else:
         k = report["k"]
@@ -433,7 +495,9 @@ def render_generalisation(reports: list[dict]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
-        "--suite", choices=["intent", "retrieval", "retrieval_hard", "all"], default="all"
+        "--suite",
+        choices=["intent", "retrieval", "retrieval_hard", "rag_quality", "all"],
+        default="all",
     )
     parser.add_argument(
         "--retrieval-mode",
@@ -441,6 +505,13 @@ def main() -> None:
         default="hybrid_rerank",
         help="Retrieval pipeline to benchmark (compare runs dense, hybrid, and hybrid_rerank)",
     )
+    parser.add_argument(
+        "--judge",
+        choices=["auto", "ragas", "llm", "heuristic"],
+        default="auto",
+        help="Scoring backend for --suite rag_quality",
+    )
+    parser.add_argument("--limit", type=int, default=None, help="Cap cases in rag_quality suite")
     parser.add_argument("--baseline-only", action="store_true", help="Skip LLM calls")
     parser.add_argument("--k", type=int, default=4)
     parser.add_argument("--json", type=Path, help="Write full results to this file")
@@ -463,6 +534,20 @@ def main() -> None:
             reports.extend(eval_retrieval_hard_compare(load(HARD_SET), k=args.k))
         else:
             reports.append(eval_retrieval_hard(load(HARD_SET), k=args.k, mode=args.retrieval_mode))
+    if args.suite == "rag_quality":
+        rag_cases = load(RAG_QUALITY_SET)
+        if args.limit:
+            rag_cases = rag_cases[: args.limit]
+        mode = "hybrid_rerank" if args.retrieval_mode == "compare" else args.retrieval_mode
+        reports.append(
+            eval_rag_quality_suite(
+                rag_cases,
+                k=args.k,
+                mode=mode,
+                judge=args.judge,
+                baseline_only=args.baseline_only,
+            )
+        )
 
     for report in reports:
         render(report)

@@ -1,0 +1,6 @@
+# Optional RAG evaluation frameworks for offline/nightly quality benchmarks.
+# Kept separate from requirements.txt so Render's 512 MB production image stays lean.
+-r requirements-dev.txt
+
+ragas>=0.2.10,<0.3
+datasets>=3.0.0,<4.0
