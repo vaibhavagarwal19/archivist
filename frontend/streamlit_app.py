@@ -6,7 +6,9 @@ inline under the reply rather than hidden in a debug panel.
 """
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
@@ -151,6 +153,27 @@ def api_request(
     if "application/json" in response.headers.get("content-type", ""):
         return response.json()
     return response.text
+
+
+def iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Parse Server-Sent Events (`event:` / `data:`) into `(event, payload)` pairs."""
+    event_name = "message"
+    data_lines: list[str] = []
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            if data_lines:
+                payload = json.loads("\n".join(data_lines))
+                yield event_name, payload
+                event_name = "message"
+                data_lines = []
+            continue
+        if line.startswith("event:"):
+            event_name = line.partition(":")[2].strip() or "message"
+        elif line.startswith("data:"):
+            data_lines.append(line.partition(":")[2].strip())
+    if data_lines:
+        yield event_name, json.loads("\n".join(data_lines))
 
 
 def set_message(message_type: str, text: str) -> None:
@@ -362,10 +385,16 @@ def render_trace(result: dict[str, Any]) -> None:
 
         usage = result.get("usage") or {}
         if usage:
+            ttft_pill = (
+                f'<span class="pill">TTFT {usage["ttft_seconds"]}s</span>'
+                if usage.get("ttft_seconds") is not None
+                else ""
+            )
             st.markdown(
                 f'<span class="pill">{usage.get("llm_calls", 0)} model calls</span>'
                 f'<span class="pill">{usage.get("total_tokens", 0):,} tokens</span>'
                 f'<span class="pill">${usage.get("estimated_cost_usd", 0):.4f}</span>'
+                f"{ttft_pill}"
                 f'<span class="pill">{usage.get("total_seconds", 0)}s</span>',
                 unsafe_allow_html=True,
             )
@@ -480,20 +509,65 @@ def render_approval_card(result: dict[str, Any], key_prefix: str, message_index:
         st.rerun()
 
 
+def stream_chat_response(prompt: str) -> dict[str, Any]:
+    """Stream status updates and answer tokens from `/api/v1/chat/stream`."""
+    headers: dict[str, str] = {"Accept": "text/event-stream"}
+    token = st.session_state.get("access_token")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    payload = {
+        "query": prompt,
+        "use_rag": st.session_state.chat_use_rag,
+        "document_id": st.session_state.chat_document_id,
+        "thread_id": st.session_state.thread_id,
+    }
+    final_result: dict[str, Any] | None = None
+    streamed_text = ""
+
+    with st.chat_message("assistant"):
+        status_box = st.empty()
+        answer_box = st.empty()
+        status_box.caption("Thinking...")
+
+        with requests.post(
+            build_url("/api/v1/chat/stream"),
+            json=payload,
+            headers=headers,
+            stream=True,
+            timeout=120,
+        ) as response:
+            if not response.ok:
+                try:
+                    detail = response.json().get("detail")
+                except Exception:
+                    detail = response.text
+                raise RuntimeError(detail or "Streaming request failed.")
+
+            for event_name, data in iter_sse_events(response.iter_lines(decode_unicode=True)):
+                if event_name == "status":
+                    status_box.caption(data.get("message", "Working..."))
+                elif event_name == "token":
+                    streamed_text += data.get("token", "")
+                    status_box.empty()
+                    answer_box.markdown(streamed_text + "▌")
+                elif event_name in {"done", "approval_required"}:
+                    final_result = data
+                    status_box.empty()
+                    if streamed_text:
+                        answer_box.markdown(streamed_text)
+                elif event_name == "error":
+                    raise RuntimeError(data.get("detail") or "Streaming error.")
+
+    if final_result is None:
+        raise RuntimeError("Stream ended before returning a final response.")
+    return final_result
+
+
 def send_chat(prompt: str) -> None:
     st.session_state.messages.append({"role": "user", "content": prompt})
     try:
-        result = api_request(
-            "/api/v1/chat",
-            method="POST",
-            json_body={
-                "query": prompt,
-                "use_rag": st.session_state.chat_use_rag,
-                "document_id": st.session_state.chat_document_id,
-                # Continues the same server-side thread so follow-ups resolve.
-                "thread_id": st.session_state.thread_id,
-            },
-        )
+        result = stream_chat_response(prompt)
         st.session_state.thread_id = result.get("thread_id") or st.session_state.thread_id
         st.session_state.messages.append(
             {"role": "assistant", "content": result.get("answer", ""), "result": result}

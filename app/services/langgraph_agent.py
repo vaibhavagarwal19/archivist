@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -140,6 +141,19 @@ INTENT_SYSTEM_PROMPT = (
 )
 
 
+NODE_STATUS_LABELS: dict[str, str] = {
+    "detect_intent": "Classifying request...",
+    "plan_retrieval": "Checking if document search is needed...",
+    "retrieve": "Searching documents...",
+    "clarify_request": "Checking for ambiguities...",
+    "understand_document": "Extracting key document facts...",
+    "plan_actions": "Planning actions...",
+    "approve_actions": "Waiting for action approval...",
+    "execute_actions": "Running tools...",
+    "respond": "Drafting response...",
+}
+
+
 class LangGraphAgentService:
     # Attempts per structured call before falling back to heuristics.
     JSON_ATTEMPTS = 2
@@ -153,38 +167,82 @@ class LangGraphAgentService:
         self.checkpointer = MemorySaver()
         self.graph = self._build_graph()
 
+    async def _invoke_structured_native(
+        self,
+        schema: type[BaseModel],
+        messages: list[Any],
+    ) -> BaseModel:
+        """Use LangChain's strict Pydantic structured output API with telemetry capture."""
+        last_error: Exception | None = None
+        for method in ("json_schema", "function_calling"):
+            try:
+                structured = self.model.with_structured_output(
+                    schema,
+                    method=method,
+                    include_raw=True,
+                )
+            except (TypeError, ValueError, NotImplementedError) as exc:
+                last_error = exc
+                continue
+
+            with telemetry.record(schema.__name__) as capture:
+                outcome = await structured.ainvoke(messages)
+                if isinstance(outcome, dict):
+                    raw = outcome.get("raw")
+                    if raw is not None:
+                        capture(raw)
+                    parsed = outcome.get("parsed")
+                    parsing_error = outcome.get("parsing_error")
+                    if parsing_error is not None:
+                        last_error = parsing_error
+                        continue
+                    if isinstance(parsed, schema):
+                        return parsed
+                    if parsed is not None:
+                        return schema.model_validate(parsed)
+                    last_error = ValueError(f"Structured output returned empty payload for {schema.__name__}")
+                    continue
+
+                capture(outcome)
+                if isinstance(outcome, schema):
+                    return outcome
+                return schema.model_validate(outcome)
+
+        raise last_error or ValueError(f"Strict structured output failed for {schema.__name__}")
+
     async def _invoke_json_model(
         self,
         schema: type[BaseModel],
         system_prompt: str,
         user_prompt: str,
     ) -> BaseModel:
-        # The expected shape is derived from the pydantic model and sent with the
-        # request. Describing the task alone is not enough: models will happily
-        # return a well-formed object that omits required fields (gpt-oss replies
-        # to the intent prompt with just {"intent": "greeting"}), which fails
-        # validation and silently drops the agent onto its keyword fallback.
+        # Messages are passed directly rather than through ChatPromptTemplate,
+        # which treats braces as template variables.
+        base_messages = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+        supports_native = callable(getattr(self.model, "with_structured_output", None))
+
         schema_block = json.dumps(schema.model_json_schema(), indent=2)
-        system = (
+        fallback_system = (
             f"{system_prompt}\n\n"
             "Return a single JSON object matching this JSON Schema:\n"
             f"{schema_block}\n\n"
             'Every property listed under "required" must be present. '
             "Return valid JSON only. Do not add markdown fences, commentary, or any extra text."
         )
-        # Messages are passed directly rather than through ChatPromptTemplate,
-        # which treats braces as template variables. That would break on both
-        # the schema above and on any user query containing a brace.
-        messages = [SystemMessage(content=system), HumanMessage(content=user_prompt)]
+        fallback_messages = [SystemMessage(content=fallback_system), HumanMessage(content=user_prompt)]
 
-        # Structured decoding fails intermittently on some hosted models, and
-        # every failure here silently downgrades the agent to its keyword
-        # heuristics. One retry recovers most of them before that happens.
+        # Prefer native Pydantic structured outputs (`json_schema` -> `function_calling`),
+        # falling back to schema-guided JSON extraction for models/stubs without it.
         last_error: Exception | None = None
         for _ in range(self.JSON_ATTEMPTS):
+            if supports_native:
+                try:
+                    return await self._invoke_structured_native(schema, base_messages)
+                except Exception as exc:
+                    last_error = exc
             try:
                 with telemetry.record(schema.__name__) as capture:
-                    response = capture(await self.model.ainvoke(messages))
+                    response = capture(await self.model.ainvoke(fallback_messages))
                 return schema.model_validate(json.loads(self._extract_json(response)))
             except Exception as exc:  # caller decides how to degrade
                 last_error = exc
@@ -1017,6 +1075,88 @@ class LangGraphAgentService:
         usage = metrics.as_dict()
         usage["total_seconds"] = round(time.perf_counter() - started, 3)
         return self._build_response(result, config, usage)
+
+    async def run_stream(
+        self,
+        query: str,
+        use_rag: bool = True,
+        user_id: int | None = None,
+        document_id: int | None = None,
+        history: list[dict[str, str]] | None = None,
+        thread_id: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Execute the LangGraph pipeline and yield typed SSE events.
+
+        Event types:
+          - `status`: node progress labels (`detect_intent`, `retrieve`, ...)
+          - `token`: streamed answer tokens from the `respond` node
+          - `approval_required`: emitted when HITL `interrupt()` pauses execution
+          - `done`: final `ChatResponse` payload with context, tools, and usage
+        """
+        started = time.perf_counter()
+        first_token_at: float | None = None
+        tokens_emitted = False
+        interrupted = False
+        config = {"configurable": {"thread_id": self._checkpoint_thread_id(user_id, thread_id)}}
+        initial_state = AgentState(
+            query=query,
+            use_rag=use_rag,
+            user_id=user_id,
+            document_id=document_id,
+            history=history or [],
+        )
+
+        with telemetry.collect(model=get_settings().llm_model) as metrics:
+            async for mode, chunk in self.graph.astream(
+                initial_state,
+                config=config,
+                stream_mode=["updates", "messages"],
+            ):
+                if mode == "updates" and isinstance(chunk, dict):
+                    for node_name in chunk:
+                        if node_name == "__interrupt__":
+                            interrupted = True
+                            continue
+                        label = NODE_STATUS_LABELS.get(node_name)
+                        if label:
+                            yield {
+                                "event": "status",
+                                "data": {"node": node_name, "message": label},
+                            }
+                elif mode == "messages":
+                    msg_chunk, metadata = chunk
+                    if metadata.get("langgraph_node") != "respond":
+                        continue
+                    text = getattr(msg_chunk, "content", "")
+                    if isinstance(text, str) and text:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                        tokens_emitted = True
+                        yield {"event": "token", "data": {"token": text}}
+
+        snapshot = self.graph.get_state(config)
+        raw_state = snapshot.values if snapshot else {}
+        if interrupted:
+            raw_state = {**raw_state, "__interrupt__": True}
+
+        usage = metrics.as_dict()
+        usage["total_seconds"] = round(time.perf_counter() - started, 3)
+        if first_token_at is not None:
+            usage["ttft_seconds"] = round(first_token_at - started, 3)
+
+        response = self._build_response(raw_state, config, usage)
+        if thread_id:
+            response.thread_id = thread_id
+
+        # Guarantee at least one token event for non-paused answers when a
+        # provider/stub returns a single completed response without chunk callbacks.
+        if not response.approval_required and not tokens_emitted and response.answer:
+            yield {"event": "token", "data": {"token": response.answer}}
+
+        if response.approval_required:
+            yield {"event": "approval_required", "data": response.model_dump()}
+        else:
+            yield {"event": "done", "data": response.model_dump()}
 
     async def resume_approval(
         self,

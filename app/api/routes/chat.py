@@ -1,6 +1,9 @@
+import json
+from collections.abc import AsyncIterator
 from functools import lru_cache
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -23,6 +26,10 @@ def get_agent_service() -> LangGraphAgentService:
     identity is passed into run() - so a single instance is safe to share.
     """
     return LangGraphAgentService()
+
+
+def _format_sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
 @router.post("", response_model=ChatResponse)
@@ -52,6 +59,62 @@ async def chat_with_agent(
     if not response.approval_required:
         conversations.append(db, current_user, thread_id, "assistant", response.answer)
     return response
+
+
+@router.post("/stream")
+async def stream_chat_with_agent(
+    payload: ChatRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    """Stream agent progress and response tokens over Server-Sent Events (SSE)."""
+    conversations = ConversationService()
+    thread_id = payload.thread_id or new_thread_id()
+    history = conversations.recent_messages(db, current_user, thread_id)
+
+    async def event_generator() -> AsyncIterator[str]:
+        final_payload: dict | None = None
+        approval_required = False
+        try:
+            async for item in get_agent_service().run_stream(
+                payload.query,
+                use_rag=payload.use_rag,
+                user_id=current_user.id,
+                document_id=payload.document_id,
+                history=history,
+                thread_id=thread_id,
+            ):
+                event_name = item["event"]
+                data = item["data"]
+                if event_name in {"done", "approval_required"}:
+                    data["thread_id"] = thread_id
+                    final_payload = data
+                    approval_required = event_name == "approval_required"
+                yield _format_sse(event_name, data)
+        except Exception as exc:
+            yield _format_sse("error", {"detail": str(exc)})
+            return
+
+        if final_payload is not None:
+            conversations.append(db, current_user, thread_id, "user", payload.query)
+            if not approval_required:
+                conversations.append(
+                    db,
+                    current_user,
+                    thread_id,
+                    "assistant",
+                    str(final_payload.get("answer", "")),
+                )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/{thread_id}/approve", response_model=ChatResponse)
